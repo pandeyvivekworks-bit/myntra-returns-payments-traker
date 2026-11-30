@@ -31,3 +31,14 @@ def test_money():assert money('1,234.56')==123456
 
 def test_platform_separation():
  a=p('ready',marketplace='Myntra',order_release_id='1',order_item_id='2');b=p('ready',marketplace='Flipkart',order_release_id='1',order_item_id='2');assert len(reconcile([a,b],date(2026,4,10))['orders'])==2
+
+
+def test_claim_awbs_are_separate_and_missing_is_not_substituted():
+ rows=[p('orders',order_release_id='R1',order_tracking_number='000F1'),p('returns',order_id='R1',return_tracking_number='000B1',type='Return',return_created_date='2026-01-01'),p('returns',order_id='R2',forward_tracking_number='F2',type='RTO',return_created_date='2026-01-01'),p('returns',order_id='R3',return_tracking_number='B3',type='Return',return_created_date='2026-01-01')]
+ cs={r['order']:r for r in reconcile(rows,date(2026,4,10))['claims']}
+ assert cs['R1']['forward_awb']=='000F1' and cs['R1']['return_awb']=='000B1'
+ assert cs['R2']['forward_awb']=='F2' and cs['R2']['return_awb']==''
+ assert cs['R3']['forward_awb']=='' and cs['R3']['return_awb']=='B3'
+ rows.append(p('returns',order_id='R1',return_tracking_number='B2',type='Return',return_created_date='2026-01-01'))
+ cs={r['order']:r for r in reconcile(rows,date(2026,4,10))['claims']}
+ assert cs['R1']['return_awb']=='000B1, B2' and cs['R1']['awb_review']

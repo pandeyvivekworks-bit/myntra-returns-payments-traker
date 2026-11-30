@@ -99,6 +99,9 @@ def reconcile(rows,asof):
  for key,g in groups.items():
   g.sort(key=lambda p:p.get('_id',0)); core=[p for p in g if p['source'] in CORE]; ident={}
   for p in core:ident.update(p['ids'])
+  # Keep forward and reverse evidence separate; never substitute one for the other.
+  fwd_awbs=sorted({p['ids']['fwd'] for p in core if p['ids'].get('fwd')}); return_awbs=sorted({p['ids']['reverse'] for p in core if p['ids'].get('reverse')})
+  claim_awbs={'forward_awb':', '.join(fwd_awbs),'return_awb':', '.join(return_awbs),'awb_review':'Multiple AWBs; verify source evidence' if len(fwd_awbs)>1 or len(return_awbs)>1 else ''}
   ref=compact_id('|'.join(key)); odate=latest(core,'order_date',('orders','elites','ready','returns','tax_sales','monthly')); alias=latest(core,'alias',('elites','ready','monthly')); brand=latest(core,'brand',('orders','elites','ready','returns')); city=latest(core,'city',('orders','elites','ready')); state=latest(core,'state',('orders','elites','ready','tax_sales'))
   pickup=latest(core,'pickup',('orders','elites','monthly','returns')); delivered=latest(core,'delivered',('orders','elites','monthly','returns')); cancel=latest(core,'cancel',('orders','elites','monthly','cancellation')); lost=latest(core,'lost'); rto=latest(core,'rto'); created=latest(core,'return_created',('returns','orders','monthly')); typ=latest(core,'return_type',('returns','elites','monthly')); recv=latest(core,'return_received',('elites','monthly')); rd=latest(core,'return_delivered',('elites','monthly')); rstatus=latest(core,'return_status',('returns',)); rawstatus=latest(core,'status',('orders','elites','monthly','ready','returns'))
   for p in g:
@@ -113,9 +116,9 @@ def reconcile(rows,asof):
    clock,days,left,opens,deadline=claim_clock(anchor,asof)
    if rd or rstatus.lower() in ('ret delivered','delivered'):kind='Courier says delivered / receipt unverified'
    else:kind='Return not received' if isreturn else 'Lost shipment'
-   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,'awb':ident.get('reverse') or ident.get('fwd',''),'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
+   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
   elif recv and (condition:=latest(core,'return_condition',('elites','monthly'))) and condition.lower() not in ('good','ok','sellable','fresh','pass'):
-   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':'Received condition: '+condition,'anchor':recv,'age':age(recv,asof),'opens':'','deadline':'','days_left':None,'status':'Policy review','alias':alias,'awb':ident.get('reverse') or ident.get('fwd',''),'spf_evidence':len(spf[key]),'policy':'Received-date dispute; separate rule required'})
+   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':'Received condition: '+condition,'anchor':recv,'age':age(recv,asof),'opens':'','deadline':'','days_left':None,'status':'Policy review','alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Received-date dispute; separate rule required'})
   # Elites payment snapshots repeat across daily/monthly files. Take latest ELITES snapshot with transactions; do not add SPF twice.
   tx=[]
   for p in reversed(core):
