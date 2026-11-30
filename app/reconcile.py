@@ -1,0 +1,152 @@
+from collections import defaultdict, Counter
+from datetime import date,timedelta
+from functools import lru_cache
+import hashlib,json,os
+from sqlalchemy import select,func
+from app.db import engine,imports,evidence,claims
+from zoneinfo import ZoneInfo
+from datetime import datetime
+START=int(os.getenv('CLAIM_START_DAYS','60')); END=int(os.getenv('CLAIM_END_DAYS','120'))
+if not 0<=START<=END:raise ValueError('Invalid claim window')
+STRONG=('release','line','seller'); CORE={'orders','ready','elites','monthly','returns','tax_sales','cancellation'}
+def today():return datetime.now(ZoneInfo('Asia/Kolkata')).date()
+def age(d,asof):return (asof-date.fromisoformat(d)).days if d else None
+def claim_clock(anchor,asof):
+ if not anchor:return ('Missing anchor',None,None,'','')
+ a=date.fromisoformat(anchor); n=(asof-a).days; start=a+timedelta(days=START); end=a+timedelta(days=END)
+ return ('Waiting' if n<START else 'Expired' if n>END else 'Urgent' if n>=END-15 else 'Claim window',n,(end-asof).days,start.isoformat(),end.isoformat())
+def clean_status(s):return str(s or '').lower().strip()
+def key_for(p):
+ i=p['ids']; return next(((k,i[k]) for k in STRONG if i.get(k)),None)
+def compact_id(v):return hashlib.sha256(v.encode()).hexdigest()[:22]
+def latest(rows,field,preferred=()):
+ for k in preferred:
+  for p in reversed(rows):
+   if p['source']==k and p.get(field) not in ('',None):return p[field]
+ return next((p[field] for p in reversed(rows) if p.get(field) not in ('',None)),'')
+def reconcile(rows,asof):
+ groups={}; idx=defaultdict(set); exceptions=[]; rest=[]; scopes=set();
+ def exc(p,msg):exceptions.append({'source':p['source'],'reason':msg,'ids':' | '.join(p['ids'].values()),'file_id':p.get('_import'),'row':p.get('_row')})
+ def add(key,p):
+  g=groups.setdefault(key,[]);g.append(p)
+  for k,v in p['ids'].items():
+   if k in STRONG or k in ('fwd','reverse'):idx[(p['platform'],k,v)].add(key)
+ def candidates(p,keys):
+  return set().union(*(idx[(p['platform'],k,v)] for k,v in p['ids'].items() if k in keys))
+ # Release ID is the verified Myntra shipment-level key. Never union different releases.
+ for p in rows:
+  if p['source'] in CORE and p['ids'].get('release'):
+   add((p['platform'],'release',p['ids']['release']),p)
+  else:rest.append(p)
+ # Fallback keys are registered only if unambiguous. Different strong keys = exception.
+ later=[]
+ for p in rest:
+  if p['source'] not in CORE:later.append(p);continue
+  cand=candidates(p,('line','seller'))
+  if not cand:cand=candidates(p,('fwd',))
+  if len(cand)>1:exc(p,'Ambiguous order identity');continue
+  if cand:
+   key=next(iter(cand));existing=groups[key]
+   # Do not attach if both known seller/line identity sets conflict. AWB alone may be shared.
+   bad=any(p['ids'].get(k) and (old:={q['ids'][k] for q in existing if q['ids'].get(k)}) and p['ids'][k] not in old for k in ('line','seller'))
+   if bad:exc(p,'Conflicting order identifiers');continue
+  else:
+   ident=key_for(p)
+   if not ident:exc(p,'Missing durable order identifier');continue
+   key=(p['platform'],*ident)
+  add(key,p)
+ # Check same release associated with multiple distinct line IDs (do not silently sum).
+ for key,g in groups.items():
+  for k in ('line','seller'):
+   vals={p['ids'][k] for p in g if p['ids'].get(k)}
+   if len(vals)>1:exc(g[0],f'Release has multiple {k} identifiers; review line-level allocation')
+ payments=defaultdict(list); banks=defaultdict(list); allocations=defaultdict(dict); spf=defaultdict(dict); pod=[]; statewise=[]; unassigned=[]
+ for p in later:
+  kind=p['source']; utr=p.get('utr','')
+  if kind in ('settlements','bank'):
+   if not utr:exc(p,'Missing UTR; no automatic match');continue
+   (payments if kind=='settlements' else banks)[utr].append(p);continue
+  if kind=='statewise':statewise.append(p);continue
+  if kind not in ('spf','pod','allocation'):continue
+  if kind=='pod':
+   if p.get('pod_type') not in ('pickup','return') or not p.get('date'):exc(p,'Invalid POD type/date');continue
+   cand=candidates(p,('reverse',) if p['pod_type']=='return' else ('fwd',))
+  else:
+   cand=candidates(p,STRONG)
+   if not cand:cand=candidates(p,('fwd',))
+  if len(cand)!=1:
+   exc(p,'No unique order match');continue
+  key=next(iter(cand));groups[key].append(p)
+  if kind=='pod':pod.append({'order':key[2],'awb':next(iter(p['ids'].values()),''),'type':p['pod_type'],'date':p['date'],'status':'AWB matched','ref':p.get('ref','')})
+  elif kind=='spf':spf[key][(p.get('utr'),p.get('issue'),p.get('date'),p.get('calculated'))]=p
+  elif kind=='allocation':allocations[key][(utr,p.get('ref') or p.get('date'),p.get('amount'))]=p
+ # Signed settlement lines keyed by invoice ref; conflicting duplicates block verification.
+ settlements=[]; bank_verified=set(); portal_utrs=set(payments)
+ for u in sorted(set(payments)|set(banks)):
+  def dedup(items):
+   d={}; conflict=False
+   for p in items:
+    k=p.get('ref') or (p.get('date'),p.get('category'),p.get('amount'),p.get('description'))
+    if k in d and d[k].get('amount')!=p.get('amount'):conflict=True
+    d[k]=p
+   return list(d.values()),conflict
+  ps,pc=dedup(payments[u]); bs,bc=dedup(banks[u]); expected=sum(p['amount'] or 0 for p in ps); credit=sum(p['amount'] or 0 for p in bs)
+  # No UTR match by amount/date alone; actual bank data required.
+  status='Review conflict' if pc or bc or any(p['amount'] is None for p in ps+bs) else 'Bank only' if not ps else 'Bank evidence missing' if not bs else 'Bank matched' if expected==credit and expected>0 else 'Amount mismatch'
+  if status=='Bank matched':bank_verified.add(u)
+  settlements.append({'utr':u,'date':max([p.get('date','') for p in ps+bs],default=''),'portal_amount':expected/100 if ps else None,'bank_amount':credit/100 if bs else None,'difference':(credit-expected)/100 if ps and bs else None,'status':status,'lines':len(ps)})
+ order_rows=[]; claim_rows=[]; details={}; cohort=defaultdict(Counter); cities=Counter(); alloc_sums=defaultdict(int); monthly_checks=[]; provisional=[]
+ for key,g in groups.items():
+  g.sort(key=lambda p:p.get('_id',0)); core=[p for p in g if p['source'] in CORE]; ident={}
+  for p in core:ident.update(p['ids'])
+  ref=compact_id('|'.join(key)); odate=latest(core,'order_date',('orders','elites','ready','returns','tax_sales','monthly')); alias=latest(core,'alias',('elites','ready','monthly')); brand=latest(core,'brand',('orders','elites','ready','returns')); city=latest(core,'city',('orders','elites','ready')); state=latest(core,'state',('orders','elites','ready','tax_sales'))
+  pickup=latest(core,'pickup',('orders','elites','monthly','returns')); delivered=latest(core,'delivered',('orders','elites','monthly','returns')); cancel=latest(core,'cancel',('orders','elites','monthly','cancellation')); lost=latest(core,'lost'); rto=latest(core,'rto'); created=latest(core,'return_created',('returns','orders','monthly')); typ=latest(core,'return_type',('returns','elites','monthly')); recv=latest(core,'return_received',('elites','monthly')); rd=latest(core,'return_delivered',('elites','monthly')); rstatus=latest(core,'return_status',('returns',)); rawstatus=latest(core,'status',('orders','elites','monthly','ready','returns'))
+  for p in g:
+   if p['source']=='pod':
+    if p.get('pod_type')=='pickup':pickup=pickup or p.get('date','')
+    if p.get('pod_type')=='return':recv=recv or p.get('date','')
+  isreturn=bool(typ or created or rto or recv or rstatus); isrto='rto' in typ.lower() or 'courier' in typ.lower() or bool(rto); reason='RTO' if isrto else 'Customer return' if isreturn else 'Lost shipment' if lost else ''
+  status='Return received' if recv else 'RTO pending' if isrto else 'Return pending' if isreturn else 'Lost reported' if lost else 'Cancelled' if cancel or 'cancel' in rawstatus.lower() else 'Delivered' if delivered or rawstatus.lower()=='delivered' else 'In transit' if pickup or rawstatus.lower()=='shipped' else 'Ready to ship' if any(p['source']=='ready' for p in core) else 'Unconfirmed'
+  # A return report's Delivered is not proof of seller possession. Contradictions stay reviewable.
+  source_set=sorted({p['source'] for p in g}); anchor=(rto or created) if isrto else created if isreturn else lost
+  if isreturn and not recv or lost and not recv and not isreturn:
+   clock,days,left,opens,deadline=claim_clock(anchor,asof)
+   if rd or rstatus.lower() in ('ret delivered','delivered'):kind='Courier says delivered / receipt unverified'
+   else:kind='Return not received' if isreturn else 'Lost shipment'
+   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,'awb':ident.get('reverse') or ident.get('fwd',''),'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
+  elif recv and (condition:=latest(core,'return_condition',('elites','monthly'))) and condition.lower() not in ('good','ok','sellable','fresh','pass'):
+   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':'Received condition: '+condition,'anchor':recv,'age':age(recv,asof),'opens':'','deadline':'','days_left':None,'status':'Policy review','alias':alias,'awb':ident.get('reverse') or ident.get('fwd',''),'spf_evidence':len(spf[key]),'policy':'Received-date dispute; separate rule required'})
+  # Elites payment snapshots repeat across daily/monthly files. Take latest ELITES snapshot with transactions; do not add SPF twice.
+  tx=[]
+  for p in reversed(core):
+   if p['source']=='elites' and p.get('transactions'):tx=p['transactions'];break
+  if not tx:
+   tx=next((p['transactions'] for p in reversed(core) if p.get('transactions')),[])
+  tx=list({(t['utr'],t['date'],t['amount'],t.get('slot')):t for t in tx}.values()); al=list(allocations[key].values())
+  ut=sorted({t['utr'] for t in tx+al if t.get('utr')}); portal=sorted(set(ut)&portal_utrs); bank=sorted(set(ut)&bank_verified)
+  for p in al:
+   if p.get('utr') and p.get('amount') is not None:alloc_sums[p['utr']]+=p['amount']
+  payment='No transaction evidence' if not ut else 'UTR in settlement' if portal else 'Software UTR only'
+  if bank:payment='Bank UTR matched; allocation pending'
+  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':anchor,'return_received':recv,'pickup':pickup,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'events':[{'source':p['source'],'file_id':p.get('_import'),'row':p.get('_row'),'fields':{k:v for k,v in p.items() if not k.startswith('_') and v not in ('',None,[],{})}} for p in g]}
+  if odate:
+   c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv)
+  if city:cities[city]+=1
+ # Explicit allocation must balance to bank-verified settlement total; no false paid label from UTR alone.
+ verified_totals={s['utr']:round(s['portal_amount']*100) for s in settlements if s['status']=='Bank matched'}
+ for row,al in provisional:
+  if al and all(p['utr'] in verified_totals and alloc_sums[p['utr']]==verified_totals[p['utr']] for p in al):row['payment']='Allocated & bank matched'
+ order_rows.sort(key=lambda r:(r['order_date'],r['order']),reverse=True); claim_rows.sort(key=lambda r:(r['days_left'] is None,r['days_left'] or 0)); settlements.sort(key=lambda x:x['date'],reverse=True)
+ return {'orders':order_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**c} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
+@lru_cache(maxsize=2)
+def cached(scope,revision,asof):
+ with engine.connect() as c:
+  rows=[]
+  for r in c.execute(select(evidence).where(evidence.c.scope==scope).order_by(evidence.c.id)):
+   p=json.loads(r.payload);p.update(_id=r.id,_import=r.import_id,_row=r.row_no);rows.append(p)
+ return reconcile(rows,date.fromisoformat(asof))
+def snapshot(scope):
+ with engine.connect() as c:
+  revision=c.execute(select(func.max(imports.c.id)).where(imports.c.scope==scope)).scalar() or 0
+ return cached(scope,revision,today().isoformat())

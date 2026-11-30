@@ -1,0 +1,7 @@
+# Test record
+Actual supplied ZIP analyzed locally: 29 files, 17 unique, 12 duplicate files; 33,743 consolidated shipment records, 4,784 provisional claim-review records, 7 UTR settlement groups, 74 exceptions, 141 daily cohorts. 373 exact release ID overlaps between Ready to Ship and Seller Orders. No bank CSV or POD attachment found in source ZIP: bank-confirmed count must not be inferred. Counts are read-model pilot outputs, not certified order/claim counts.
+
+Run `python -m pytest -q` for deterministic reconciliation tests. Run `python -m app.cli verify --scope seller-27670` for current database counts. Browser direct navigation was blocked in the generation environment. Reticle has NOT been executed or connected; use it on your development machine.
+
+## Reticle local QA
+Install Node.js >=20.11, then run in repository: `npx @reticlehq/server` for a quick check, `npx @reticlehq/server init --dry-run` to inspect setup. Start the Python server first. Follow the upstream instructions for manual browser/framework integration if autodetection is not supported for this vanilla HTML/FastAPI app. Do not connect the production database or upload personal/financial records to QA cloud tools. Use a synthetic test workspace only. Suggested flows: import sample twice (duplicate skip), find order by AWB, original-date cohort after receipt, claim deadline and save workflow, UTR amount mismatch then exact match, export filtered rows, mobile navigation. Record pass/fail/unknown with evidence. See https://github.com/reticlehq/reticle.

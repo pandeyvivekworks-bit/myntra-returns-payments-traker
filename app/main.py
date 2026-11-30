@@ -1,0 +1,116 @@
+import os, secrets, io, json, re, hmac
+from pathlib import Path
+from datetime import date,timedelta
+from collections import Counter
+from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form, Depends, Query
+from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import select, update, insert
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from app.db import engine,init,imports,claims,now
+from app.importer import ingest,MAX_FILE
+from app.reconcile import snapshot,today,START,END
+from starlette.concurrency import run_in_threadpool
+app=FastAPI(title='ReturnLedger',docs_url=None,redoc_url=None,openapi_url=None)
+security=HTTPBasic(auto_error=False)
+USER=os.getenv('ADMIN_USER','admin'); PASSWORD=os.getenv('ADMIN_PASSWORD',''); DEMO=os.getenv('DEMO_MODE')=='1' and not os.getenv('RAILWAY_ENVIRONMENT')
+if not PASSWORD and not DEMO:raise RuntimeError('Set ADMIN_PASSWORD (or DEMO_MODE=1 for local testing only)')
+if PASSWORD and len(PASSWORD)<12:raise RuntimeError('ADMIN_PASSWORD must be 12+ characters')
+if os.getenv('RAILWAY_ENVIRONMENT') and not os.getenv('DATABASE_URL'):raise RuntimeError('PostgreSQL DATABASE_URL required on Railway')
+init()
+def auth(c:HTTPBasicCredentials=Depends(security)):
+ if DEMO and not PASSWORD:return 'demo'
+ if not c or not secrets.compare_digest(c.username.encode(),USER.encode()) or not secrets.compare_digest(c.password.encode(),PASSWORD.encode()):raise HTTPException(401,'Authentication required',headers={'WWW-Authenticate':'Basic realm="ReturnLedger"'})
+ return USER
+@app.middleware('http')
+async def guard(req:Request,call_next):
+ if req.method in ('POST','PUT','PATCH','DELETE') and req.headers.get('x-returnledger')!='1':return JSONResponse({'detail':'Required same-origin request header'},403)
+ r=await call_next(req);r.headers['X-Content-Type-Options']='nosniff';r.headers['X-Frame-Options']='DENY';r.headers['Referrer-Policy']='no-referrer';r.headers['Cache-Control']='no-store';r.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+ return r
+@app.get('/health')
+def health():
+ with engine.connect() as c:c.execute(select(1))
+ return {'status':'ok'}
+def scope_ok(s):
+ if not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}',s):raise HTTPException(400,'Invalid workspace name')
+ return s
+def claim_states(scope):
+ with engine.connect() as c:return {r.case_key:dict(r._mapping) for r in c.execute(select(claims).where(claims.c.scope==scope))}
+def claim_list(scope,s):
+ states=claim_states(scope);return [dict(r,workflow=states.get(r['case_key'],{}).get('status','Open'),ticket=states.get(r['case_key'],{}).get('ticket',''),note=states.get(r['case_key'],{}).get('note','')) for r in s['claims']]
+@app.get('/',response_class=HTMLResponse)
+def home(_=Depends(auth)):return HTMLResponse((Path(__file__).parent/'index.html').read_text(encoding='utf-8'))
+@app.get('/api/scopes')
+def scopes(_=Depends(auth)):
+ with engine.connect() as c:return sorted({r[0] for r in c.execute(select(imports.c.scope).distinct())}|{'seller-27670'})
+@app.post('/api/import')
+async def upload(file:UploadFile=File(...),scope:str=Form('seller-27670'),_=Depends(auth)):
+ scope_ok(scope); b=await file.read(MAX_FILE+1);await file.close()
+ if len(b)>MAX_FILE:raise HTTPException(413,'45 MiB file limit')
+ try:return await run_in_threadpool(ingest,scope,Path(file.filename or 'report').name,b)
+ except (ValueError, OSError) as e:raise HTTPException(400,str(e))
+ except Exception:raise HTTPException(400,'Invalid or unsupported report')
+@app.get('/api/summary')
+def summary(scope:str='seller-27670',_=Depends(auth)):
+ s=snapshot(scope_ok(scope));c=Counter(r['status'] for r in s['orders']); cl=claim_list(scope,s);cc=Counter(r['status'] for r in cl if r['workflow']=='Open');p=Counter(r['status'] for r in s['settlements']);last=max((r['date'] for r in s['settlements'] if r['portal_amount'] is not None and r['date']),default='');next_est=(date.fromisoformat(last)+timedelta(days=3)).isoformat() if last else ''
+ return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6]}
+@app.get('/api/order/{key}')
+def order(key:str,scope:str='seller-27670',_=Depends(auth)):
+ s=snapshot(scope_ok(scope));d=s['details'].get(key)
+ if not d:raise HTTPException(404,'Order not found')
+ return d
+@app.get('/api/imports/{id}/file')
+def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
+ with engine.connect() as c:r=c.execute(select(imports.c.name,imports.c.data).where(imports.c.id==id,imports.c.scope==scope_ok(scope))).first()
+ if not r:raise HTTPException(404)
+ from urllib.parse import quote
+ return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
+VIEWS={'orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+def get_rows(view,scope):
+ scope_ok(scope)
+ if view=='imports':
+  with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc()))]
+ s=snapshot(scope)
+ if view=='claims':return claim_list(scope,s)
+ if view=='monthly':return [r for r in s['orders'] if r['monthly_match']!='No monthly row']
+ if view=='returns':return [r for r in s['orders'] if r['return_type'] in ('RTO','Customer return')]
+ if view=='cancelled':return [r for r in s['orders'] if r['status']=='Cancelled']
+ if view=='ready':return [r for r in s['orders'] if 'ready' in r['sources'].split(', ')]
+ return s[view]
+def filtered(rows,q='',day='',status=''):
+ if q:rows=[r for r in rows if q.lower() in ' '.join(str(v) for v in r.values()).lower()]
+ if day:rows=[r for r in rows if r.get('order_date',r.get('date',''))==day]
+ if status:rows=[r for r in rows if r.get('status')==status]
+ return rows
+@app.get('/api/table/{view}')
+def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),_=Depends(auth)):
+ if view not in VIEWS:raise HTTPException(404)
+ rows=filtered(get_rows(view,scope),q,day,status);return {'rows':rows[(page-1)*size:page*size],'total':len(rows),'page':page,'size':size}
+@app.post('/api/claim/{key}')
+async def save_claim(key:str,request:Request,scope:str='seller-27670',_=Depends(auth)):
+ scope_ok(scope); data=await request.json();status=data.get('status');ticket=str(data.get('ticket',''))[:120];note=str(data.get('note',''))[:2000]
+ if status not in ('Open','Filed','Approved','Rejected','Closed'):raise HTTPException(400,'Invalid claim status')
+ if not any(r['case_key']==key for r in snapshot(scope)['claims']):raise HTTPException(404,'Claim not found')
+ if status=='Filed' and not ticket:raise HTTPException(400,'Ticket required')
+ with engine.begin() as c:
+  where=(claims.c.scope==scope)&(claims.c.case_key==key);vals=dict(status=status,ticket=ticket,note=note,updated=now())
+  if c.execute(select(claims.c.id).where(where)).first():c.execute(update(claims).where(where).values(**vals))
+  else:c.execute(insert(claims).values(scope=scope,case_key=key,**vals))
+ return {'status':'saved'}
+def safe_cell(v):
+ if isinstance(v,(int,float)) or v is None:return v
+ s=str(v);return "'"+s if s.startswith(('=','+','-','@','\t','\r')) else s
+@app.get('/api/export/{view}')
+def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',_=Depends(auth)):
+ if view not in VIEWS|{'all'}:raise HTTPException(404)
+ w=Workbook();w.remove(w.active)
+ for name in (sorted(VIEWS) if view=='all' else [view]):
+  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status);headers=list(dict.fromkeys(k for r in rows for k in r)) or ['No records'];ws.append(headers)
+  for r in rows:ws.append([safe_cell(r.get(k)) for k in headers])
+  for c in ws[1]:c.fill=PatternFill('solid',fgColor='14342F');c.font=Font(color='FFFFFF',bold=True)
+  ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
+  for cells in ws.columns:
+   ws.column_dimensions[cells[0].column_letter].width=min(46,max(14,len(str(cells[0].value))+3))
+ b=io.BytesIO();w.save(b);b.seek(0)
+ return StreamingResponse(b,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="returnledger-{view}.xlsx"'})
