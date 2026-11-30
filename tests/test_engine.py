@@ -71,3 +71,12 @@ def test_received_condition_and_ambiguous_return():
  a=p('elites',order_release_id='R1',return_awb='B',return_type='customer_return',return_is_received='Yes',return_received_date='2026-02-01',return_condition='Damaged',payment_1_transaction_id='U1',payment_1_final_settlement='-100')
  s=reconcile([a],date(2026,4,10));assert s['deductions'][0]['status']=='Review received condition' and s['claims'][0]['status']=='Policy review'
  b=p('returns',order_id='R1',return_tracking_number='B2',type='Return');s=reconcile([a,b],date(2026,4,10));assert s['deductions'][0]['status']=='Review multiple shipment / return IDs'
+
+def test_r4_dates_and_pod_dedup():
+ from app.reconcile import START, END
+ assert (START,END)==(60,120)
+ r=p('returns',order_id='R4',type='RTO',order_rto_date='2026-10-01',return_created_date='1970-01-01',return_tracking_number='REV4')
+ s=reconcile([r],date(2026,11,30));c=s['claims'][0]
+ assert c['return_created']=='2026-10-01' and c['return_age']==60 and c['opens_in']==0 and c['days_left']==60
+ pod=p('pod',awb='REV4',pod_type='return',pod_date='2026-12-01',pod_reference='P4')
+ s=reconcile([r,pod,dict(pod)],date(2026,12,2));assert len(s['pod'])==1 and len(s['orders'])==1 and not s['claims']

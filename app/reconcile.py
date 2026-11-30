@@ -2,11 +2,13 @@ from collections import defaultdict, Counter
 from datetime import date,timedelta
 from functools import lru_cache
 import hashlib,json,os
+from threading import RLock
 from sqlalchemy import select,func
 from app.db import engine,imports,evidence,claims
 from zoneinfo import ZoneInfo
 from datetime import datetime
-START=int(os.getenv('CLAIM_START_DAYS','60')); END=int(os.getenv('CLAIM_END_DAYS','120'))
+# Provisional missing-return policy defaults, independent of Railway variables.
+START=60; END=120
 if not 0<=START<=END:raise ValueError('Invalid claim window')
 STRONG=('release','line','seller'); CORE={'orders','ready','elites','monthly','returns','tax_sales','cancellation'}
 def today():return datetime.now(ZoneInfo('Asia/Kolkata')).date()
@@ -19,11 +21,15 @@ def clean_status(s):return str(s or '').lower().strip()
 def key_for(p):
  i=p['ids']; return next(((k,i[k]) for k in STRONG if i.get(k)),None)
 def compact_id(v):return hashlib.sha256(v.encode()).hexdigest()[:22]
+DATE_FIELDS={'order_date','pickup','delivered','cancel','return_created','rto','lost','return_received','return_delivered'}
+DATE_SENTINELS={'1970-01-01','1900-01-01','1899-12-30','0001-01-01'}
+def present(p,field):
+ v=p.get(field);return v not in ('',None) and not (field in DATE_FIELDS and v in DATE_SENTINELS)
 def latest(rows,field,preferred=()):
  for k in preferred:
   for p in reversed(rows):
-   if p['source']==k and p.get(field) not in ('',None):return p[field]
- return next((p[field] for p in reversed(rows) if p.get(field) not in ('',None)),'')
+   if p['source']==k and present(p,field):return p[field]
+ return next((p[field] for p in reversed(rows) if present(p,field)),'')
 def reconcile(rows,asof):
  groups={}; idx=defaultdict(set); exceptions=[]; rest=[]; scopes=set();
  def exc(p,msg):exceptions.append({'source':p['source'],'reason':msg,'ids':' | '.join(p['ids'].values()),'file_id':p.get('_import'),'row':p.get('_row')})
@@ -34,7 +40,15 @@ def reconcile(rows,asof):
  def candidates(p,keys):
   return set().union(*(idx[(p['platform'],k,v)] for k,v in p['ids'].items() if k in keys))
  # Release ID is the verified Myntra shipment-level key. Never union different releases.
- for p in rows:
+ seen=set(); unique=[]
+ # Keep the last occurrence to preserve R3's latest-snapshot semantics.
+ for p in reversed(rows):
+  if p['source'] in CORE or p['source']=='pod':
+   fingerprint=json.dumps({k:v for k,v in p.items() if not k.startswith('_')},sort_keys=True,ensure_ascii=False)
+   if fingerprint in seen:continue
+   seen.add(fingerprint)
+  unique.append(p)
+ for p in reversed(unique):
   if p['source'] in CORE and p['ids'].get('release'):
    add((p['platform'],'release',p['ids']['release']),p)
   else:rest.append(p)
@@ -159,17 +173,17 @@ def reconcile(rows,asof):
    else:action='Review deduction - no return evidence'
    if payment_conflict:exc(core[0],'Negative payment allocation disagrees with software evidence')
   debit_fields={'deduction_amount':debit_amount,'deduction_count':len(debits),'deduction_utr':', '.join(debit_utrs),'deduction_date':max((t.get('date','') for t in debits),default=''),'deduction_action':action,'deduction_payment_review':'Allocation mismatch' if payment_conflict else 'Missing UTR' if any(not t.get('utr') for t in debits) else 'Reported debit; not bank verified' if debits else '', 'software_deduction_amount':sum(t['amount'] for t in software_debits)/100 if software_debits else None,'allocation_deduction_amount':sum(t['amount'] for t in allocation_debits)/100 if allocation_debits else None}
-  if claim is not None:claim.update(debit_fields,return_received=recv)
+  if claim is not None:claim.update(debit_fields,return_received=recv,return_created=created or rto,return_age=age(created or rto,asof),opens_in=max(0,START-claim['age']) if claim['opens'] and claim['age'] is not None else None)
   ut=sorted({t['utr'] for t in tx+al if t.get('utr')}); portal=sorted(set(ut)&portal_utrs); bank=sorted(set(ut)&bank_verified)
   for p in al:
    if p.get('utr') and p.get('amount') is not None:alloc_sums[p['utr']]+=p['amount']
   payment='No transaction evidence' if not ut else 'UTR in settlement' if portal else 'Software UTR only'
   if bank:payment='Bank UTR matched; allocation pending'
-  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':anchor,'return_received':recv,'pickup':pickup,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
   row.update(debit_fields)
   if debits:
    clock,days,left,opens,deadline=claim_clock(anchor,asof) if (isreturn or lost) and not recv else ('',None,None,'','')
-   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':anchor,'return_received':recv,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
+   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':max(0,START-days) if days is not None else None,'return_received':recv,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
   order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'events':[{'source':p['source'],'file_id':p.get('_import'),'row':p.get('_row'),'fields':{k:v for k,v in p.items() if not k.startswith('_') and v not in ('',None,[],{})}} for p in g]}
   if odate:
    c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv);c['deducted_orders']+=bool(debits);c['deduction_paise']+=sum(t['amount'] for t in debits)
@@ -188,7 +202,8 @@ def cached(scope,revision,asof):
   for r in c.execute(select(evidence).where(evidence.c.scope==scope).order_by(evidence.c.id)):
    p=json.loads(r.payload);p.update(_id=r.id,_import=r.import_id,_row=r.row_no);rows.append(p)
  return reconcile(rows,date.fromisoformat(asof))
+_snapshot_lock=RLock()
 def snapshot(scope):
  with engine.connect() as c:
   revision=c.execute(select(func.max(imports.c.id)).where(imports.c.scope==scope)).scalar() or 0
- return cached(scope,revision,today().isoformat())
+ with _snapshot_lock:return cached(scope,revision,today().isoformat())

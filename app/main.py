@@ -1,6 +1,8 @@
 import os, secrets, io, json, re, hmac
 from pathlib import Path
-from datetime import date,timedelta
+from datetime import date,timedelta,datetime
+from zoneinfo import ZoneInfo
+from fastapi.staticfiles import StaticFiles
 from collections import Counter
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form, Depends, Query
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, JSONResponse
@@ -8,7 +10,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import select, update, insert
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
-from app.db import engine,init,imports,claims,now
+from app.db import engine,init,imports,claims,now,batch_attempts
 from app.importer import ingest,MAX_FILE
 from app.reconcile import snapshot,today,START,END
 from starlette.concurrency import run_in_threadpool
@@ -19,6 +21,7 @@ if not PASSWORD and not DEMO:raise RuntimeError('Set ADMIN_PASSWORD (or DEMO_MOD
 if PASSWORD and len(PASSWORD)<12:raise RuntimeError('ADMIN_PASSWORD must be 12+ characters')
 if os.getenv('RAILWAY_ENVIRONMENT') and not os.getenv('DATABASE_URL'):raise RuntimeError('PostgreSQL DATABASE_URL required on Railway')
 init()
+app.mount("/static",StaticFiles(directory=Path(__file__).parent/"static"),name="static")
 def auth(c:HTTPBasicCredentials=Depends(security)):
  if DEMO and not PASSWORD:return 'demo'
  if not c or not secrets.compare_digest(c.username.encode(),USER.encode()) or not secrets.compare_digest(c.password.encode(),PASSWORD.encode()):raise HTTPException(401,'Authentication required',headers={'WWW-Authenticate':'Basic realm="ReturnLedger"'})
@@ -48,9 +51,47 @@ def scopes(_=Depends(auth)):
 async def upload(file:UploadFile=File(...),scope:str=Form('seller-27670'),_=Depends(auth)):
  scope_ok(scope); b=await file.read(MAX_FILE+1);await file.close()
  if len(b)>MAX_FILE:raise HTTPException(413,'45 MiB file limit')
- try:return await run_in_threadpool(ingest,scope,Path(file.filename or 'report').name,b)
- except (ValueError, OSError) as e:raise HTTPException(400,str(e))
- except Exception:raise HTTPException(400,'Invalid or unsupported report')
+ name=Path(file.filename or 'report').name
+ try:
+  results=await run_in_threadpool(ingest,scope,name,b)
+ except (ValueError,OSError) as e:
+  results=[{'file':name,'status':'failed','error':str(e),'rows':0}]
+ except Exception:
+  results=[{'file':name,'status':'failed','error':'Invalid or unsupported report','rows':0}]
+ def record():
+  with engine.begin() as c:
+   for r in results:c.execute(insert(batch_attempts).values(scope=scope,day=today().isoformat(),name=r['file'],status=r['status'],rows=r.get('rows',0),created=now()))
+ await run_in_threadpool(record)
+ return results
+def daily_batches(scope):
+ # Historical saved imports are counted directly; R4 attempt log supplies duplicate/failure counts.
+ groups={}
+ def group(day):return groups.setdefault(day,{'date':day,'batch_id':'BCH-'+day.replace('-',''),'files':0,'rows':0,'duplicates':0,'failed':0,'status':'Completed'})
+ with engine.connect() as c:
+  for r in c.execute(select(imports.c.created,imports.c.rows).where(imports.c.scope==scope)):
+   try:d=datetime.fromisoformat(r.created).astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat()
+   except (ValueError,TypeError):continue
+   g=group(d);g['files']+=1;g['rows']+=r.rows or 0
+  for r in c.execute(select(batch_attempts.c.day,batch_attempts.c.status).where(batch_attempts.c.scope==scope)):
+   g=group(r.day)
+   if r.status=='duplicate':g['duplicates']+=1
+   if r.status=='failed':g['failed']+=1;g['status']='Needs review'
+ return sorted(groups.values(),key=lambda x:x['date'],reverse=True)
+
+@app.get('/api/insights/{view}')
+def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
+ scope_ok(scope);s=snapshot(scope)
+ if view=='claims':
+  rows=claim_list(scope,s);counts=Counter(r['status'] if r['workflow']=='Open' else r['workflow'] for r in rows)
+  ages=[r['return_age'] for r in rows if r.get('return_age') is not None];left=[r['days_left'] for r in rows if r.get('days_left') is not None]
+  return {'counts':counts,'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
+ if view=='imports':
+  b=daily_batches(scope);return {'batches':len(b),'files':sum(r['files'] for r in b),'duplicates':sum(r['duplicates'] for r in b),'failed':sum(r['failed'] for r in b),'today':next((r for r in b if r['date']==today().isoformat()),{}),'exceptions':len(s['exceptions']),'exception_counts':Counter(r['reason'] for r in s['exceptions'])}
+ if view=='dashboard':
+  return {'payouts':s['settlements'][:7]}
+ if view not in VIEWS:raise HTTPException(404)
+ rows=get_rows(view,scope);return {'total':len(rows),'counts':Counter(str(r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records') for r in rows),'deductions':round(sum(r.get('deduction_amount') or 0 for r in rows),2)}
+
 @app.get('/api/summary')
 def summary(scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));c=Counter(r['status'] for r in s['orders']); cl=claim_list(scope,s);cc=Counter(r['status'] for r in cl if r['workflow']=='Open');p=Counter(r['status'] for r in s['settlements']);last=max((r['date'] for r in s['settlements'] if r['portal_amount'] is not None and r['date']),default='');next_est=(date.fromisoformat(last)+timedelta(days=3)).isoformat() if last else ''
@@ -66,9 +107,10 @@ def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  if not r:raise HTTPException(404)
  from urllib.parse import quote
  return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
-VIEWS={'deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+VIEWS={'batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
 def get_rows(view,scope):
  scope_ok(scope)
+ if view=='batches':return daily_batches(scope)
  if view=='imports':
   with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc()))]
  s=snapshot(scope)
@@ -81,7 +123,7 @@ def get_rows(view,scope):
 def filtered(rows,q='',day='',status=''):
  if q:rows=[r for r in rows if q.lower() in ' '.join(str(v) for v in r.values()).lower()]
  if day:rows=[r for r in rows if r.get('order_date',r.get('date',''))==day]
- if status:rows=[r for r in rows if r.get('status')==status]
+ if status:rows=[r for r in rows if (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
  return rows
 @app.get('/api/table/{view}')
 def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),_=Depends(auth)):
@@ -109,7 +151,7 @@ def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',_
   ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status);headers=list(dict.fromkeys(k for r in rows for k in r)) or ['No records'];ws.append(headers)
   for r in rows:ws.append([safe_cell(r.get(k)) for k in headers])
   for c in ws[1]:c.fill=PatternFill('solid',fgColor='14342F');c.font=Font(color='FFFFFF',bold=True)
-  ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
+  ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
   for cells in ws.columns:
    ws.column_dimensions[cells[0].column_letter].width=min(46,max(14,len(str(cells[0].value))+3))
  b=io.BytesIO();w.save(b);b.seek(0)
