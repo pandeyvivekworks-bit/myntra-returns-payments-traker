@@ -54,7 +54,7 @@ async def upload(file:UploadFile=File(...),scope:str=Form('seller-27670'),_=Depe
 @app.get('/api/summary')
 def summary(scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));c=Counter(r['status'] for r in s['orders']); cl=claim_list(scope,s);cc=Counter(r['status'] for r in cl if r['workflow']=='Open');p=Counter(r['status'] for r in s['settlements']);last=max((r['date'] for r in s['settlements'] if r['portal_amount'] is not None and r['date']),default='');next_est=(date.fromisoformat(last)+timedelta(days=3)).isoformat() if last else ''
- return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6]}
+ return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6]}
 @app.get('/api/order/{key}')
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=s['details'].get(key)
@@ -66,7 +66,7 @@ def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  if not r:raise HTTPException(404)
  from urllib.parse import quote
  return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
-VIEWS={'orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+VIEWS={'deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
 def get_rows(view,scope):
  scope_ok(scope)
  if view=='imports':

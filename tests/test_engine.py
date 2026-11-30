@@ -42,3 +42,32 @@ def test_claim_awbs_are_separate_and_missing_is_not_substituted():
  rows.append(p('returns',order_id='R1',return_tracking_number='B2',type='Return',return_created_date='2026-01-01'))
  cs={r['order']:r for r in reconcile(rows,date(2026,4,10))['claims']}
  assert cs['R1']['return_awb']=='000B1, B2' and cs['R1']['awb_review']
+
+
+def test_negative_payment_survives_positive_net_and_repeated_snapshots():
+ a=p('elites',order_release_id='R1',sub_order_number='L1',order_date='2026-01-01',sent_awb='F',return_awb='B',return_type='customer_return',payment_1_transaction_id='U1',payment_1_final_settlement='600',payment_2_transaction_id='U2',payment_2_final_settlement='-450',payment_2_date='2026-02-01')
+ b=p('elites',order_release_id='R1',sub_order_number='L1',payment_1_transaction_id='U2',payment_1_final_settlement='-450',payment_1_date='2026-02-01')
+ ret=p('returns',order_id='R1',return_id='RT1',return_tracking_number='B',type='Return',return_created_date='2026-02-01')
+ s=reconcile([a,b,a,ret],date(2026,4,10));d=s['deductions'][0];assert d['deduction_amount']==-450 and d['deduction_count']==1;assert s['orders'][0]['software_amount']==150;assert d['status']=='Missing return / loss - claim review';assert s['claims'][0]['deduction_amount']==-450 and s['daily'][0]['deducted_orders']==1
+ pod=p('pod',awb='B',pod_type='return',pod_date='2026-04-11');s=reconcile([a,b,a,ret,pod],date(2026,4,12));assert s['deductions'][0]['status']=='No missing-return claim' and not s['claims']
+
+
+def test_negative_history_and_no_return_evidence():
+ a=p('elites',order_release_id='R1',payment_1_transaction_id='U1',payment_1_final_settlement='-123')
+ b=p('elites',order_release_id='R1',payment_1_transaction_id='U2',payment_1_final_settlement='500')
+ s=reconcile([a,b],date(2026,4,10));assert s['deductions'][0]['deduction_amount']==-123;assert s['deductions'][0]['status']=='Review deduction - no return evidence';assert not s['claims']
+
+
+def test_negative_allocation_overlap_and_missing_utr():
+ a=p('elites',order_release_id='R1',payment_1_transaction_id='U1',payment_1_final_settlement='-123')
+ b=p('allocation',order_id='R1',utr='U1',net_amount='-123',allocation_id='A1')
+ c=p('allocation',order_id='R1',utr='U2',net_amount='-50',allocation_id='A2')
+ s=reconcile([a,b,c],date(2026,4,10));assert s['deductions'][0]['deduction_amount']==-173
+ b['amount']=-12400;s=reconcile([a,b,c],date(2026,4,10));assert s['deductions'][0]['deduction_payment_review']=='Allocation mismatch'
+ no=p('elites',order_release_id='R2',payment_1_final_settlement='-10');s=reconcile([no],date(2026,4,10));assert s['deductions'][0]['deduction_payment_review']=='Missing UTR'
+
+
+def test_received_condition_and_ambiguous_return():
+ a=p('elites',order_release_id='R1',return_awb='B',return_type='customer_return',return_is_received='Yes',return_received_date='2026-02-01',return_condition='Damaged',payment_1_transaction_id='U1',payment_1_final_settlement='-100')
+ s=reconcile([a],date(2026,4,10));assert s['deductions'][0]['status']=='Review received condition' and s['claims'][0]['status']=='Policy review'
+ b=p('returns',order_id='R1',return_tracking_number='B2',type='Return');s=reconcile([a,b],date(2026,4,10));assert s['deductions'][0]['status']=='Review multiple shipment / return IDs'

@@ -72,7 +72,7 @@ def normalize(kind,r):
   p.update(order_date=d('order_date'),pickup=d('pickup_scan_datetime','pick_up_date'),delivered=d('forward_delivery_date','fwd_delivery_date'),cancel=d('cancellation_date','cancel_date') if (kind=='monthly' or g('is_cancelled').lower()=='yes') else '',return_created=d('return_date'),return_type=g('return_type'),return_received=d('return_received_date','received_date') if kind=='monthly' or g('return_is_received').lower()=='yes' else '',return_received_flag=g('return_is_received'),return_delivered=d('return_delivered_date','rtn_delivered_date'),return_reason=g('return_reason'),return_condition=g('return_condition','rtn_condition'),payment_status=g('payment_status'),transactions=[])
   for j in range(1,6) if kind=='elites' else [0]:
    pre=f'payment_{j}_' if j else ''; txn=i(pre+'transaction_id'); amt=money(g(pre+'final_settlement' if j else 'final_sett_amt')); day=d(pre+'date' if j else 'payment_date')
-   if txn and amt is not None:p['transactions'].append({'utr':txn,'amount':amt,'date':day,'status':g(pre+'status','payment_status'),'slot':j})
+   if amt is not None and (txn or amt<0):p['transactions'].append({'utr':txn,'amount':amt,'date':day,'status':g(pre+'status','payment_status'),'slot':j})
  elif kind=='tax_sales':
   ids(release=i('sale_order_code'),order_fk=i('order_code'),seller=i('seller_order_id'),fwd=i('tracking_no'));p.update(order_date=d('order_created_date'),status='',amount=money(g('total_amount')))
  elif kind=='spf':

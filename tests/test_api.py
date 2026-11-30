@@ -28,6 +28,13 @@ from openpyxl import load_workbook
 from io import BytesIO
 w=load_workbook(BytesIO(c.get('/api/export/claims?q=000456',auth=auth).content));rs=list(w.active.values);h=rs[0]
 assert rs[1][h.index('forward_awb')]=='000123' and rs[1][h.index('return_awb')]=='000456'
+el=b'Order Release ID,Sub Order Number,Sent AWB,Return Is Received,Return AWB,Return Type,Payment 1 Transaction ID,Payment 1 Final Settlement\\nR-AWB,L1,000123,No,000456,customer_return,U-DEBIT,-250\\n'
+r=c.post('/api/import',auth=auth,headers=headers,files={'file':('elites.csv',el,'text/csv')});assert r.json()[0]['status']=='saved',r.text
+r=c.get('/api/table/deductions?q=U-DEBIT',auth=auth).json();assert r['total']==1,r
+assert r['rows'][0]['deduction_amount']==-250 and r['rows'][0]['return_awb']=='000456',r
+w=load_workbook(BytesIO(c.get('/api/export/deductions',auth=auth).content));rs=list(w.active.values);assert rs[1][rs[0].index('deduction_amount')]==-250
+assert c.get('/api/summary',auth=auth).json()['deduction_total']==1
+
 
 '''
     with tempfile.TemporaryDirectory() as tmp:

@@ -95,7 +95,7 @@ def reconcile(rows,asof):
   status='Review conflict' if pc or bc or any(p['amount'] is None for p in ps+bs) else 'Bank only' if not ps else 'Bank evidence missing' if not bs else 'Bank matched' if expected==credit and expected>0 else 'Amount mismatch'
   if status=='Bank matched':bank_verified.add(u)
   settlements.append({'utr':u,'date':max([p.get('date','') for p in ps+bs],default=''),'portal_amount':expected/100 if ps else None,'bank_amount':credit/100 if bs else None,'difference':(credit-expected)/100 if ps and bs else None,'status':status,'lines':len(ps)})
- order_rows=[]; claim_rows=[]; details={}; cohort=defaultdict(Counter); cities=Counter(); alloc_sums=defaultdict(int); monthly_checks=[]; provisional=[]
+ order_rows=[]; claim_rows=[]; deduction_rows=[]; details={}; cohort=defaultdict(Counter); cities=Counter(); alloc_sums=defaultdict(int); monthly_checks=[]; provisional=[]
  for key,g in groups.items():
   g.sort(key=lambda p:p.get('_id',0)); core=[p for p in g if p['source'] in CORE]; ident={}
   for p in core:ident.update(p['ids'])
@@ -112,6 +112,7 @@ def reconcile(rows,asof):
   status='Return received' if recv else 'RTO pending' if isrto else 'Return pending' if isreturn else 'Lost reported' if lost else 'Cancelled' if cancel or 'cancel' in rawstatus.lower() else 'Delivered' if delivered or rawstatus.lower()=='delivered' else 'In transit' if pickup or rawstatus.lower()=='shipped' else 'Ready to ship' if any(p['source']=='ready' for p in core) else 'Unconfirmed'
   # A return report's Delivered is not proof of seller possession. Contradictions stay reviewable.
   source_set=sorted({p['source'] for p in g}); anchor=(rto or created) if isrto else created if isreturn else lost
+  claim=None
   if isreturn and not recv or lost and not recv and not isreturn:
    clock,days,left,opens,deadline=claim_clock(anchor,asof)
    if rd or rstatus.lower() in ('ret delivered','delivered'):kind='Courier says delivered / receipt unverified'
@@ -119,6 +120,7 @@ def reconcile(rows,asof):
    claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
   elif recv and (condition:=latest(core,'return_condition',('elites','monthly'))) and condition.lower() not in ('good','ok','sellable','fresh','pass'):
    claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':'Received condition: '+condition,'anchor':recv,'age':age(recv,asof),'opens':'','deadline':'','days_left':None,'status':'Policy review','alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Received-date dispute; separate rule required'})
+  if claim_rows and claim_rows[-1]['case_key']==ref:claim=claim_rows[-1]
   # Elites payment snapshots repeat across daily/monthly files. Take latest ELITES snapshot with transactions; do not add SPF twice.
   tx=[]
   for p in reversed(core):
@@ -126,22 +128,59 @@ def reconcile(rows,asof):
   if not tx:
    tx=next((p['transactions'] for p in reversed(core) if p.get('transactions')),[])
   tx=list({(t['utr'],t['date'],t['amount'],t.get('slot')):t for t in tx}.values()); al=list(allocations[key].values())
+  # Deduction evidence is historical: later snapshots and positive payments must not hide a debit.
+  # A repeated UTR/date/amount is one reported event, independent of slot and report.
+  negative={}
+  for p in core:
+   for t in p.get('transactions',[]):
+    if t['amount']<0:negative[(t.get('utr',''),t.get('date',''),t['amount'])]=t
+  # Allocation and software evidence can describe the same debit. Prefer software for overlapping UTRs;
+  # keep the separate allocation amount and mark differences for review rather than adding both.
+  software_debits=list(negative.values()); software_utrs={t.get('utr','') for t in software_debits if t.get('utr')}
+  allocation_debits=[t for t in al if t.get('amount') is not None and t['amount']<0]
+  overlap=set(t.get('utr','') for t in allocation_debits)&software_utrs
+  payment_conflict=any(sum(t['amount'] for t in software_debits if t.get('utr')==u)!=sum(t['amount'] for t in allocation_debits if t.get('utr')==u) for u in overlap)
+  for t in allocation_debits:
+   if t.get('utr','') not in software_utrs:negative.setdefault((t.get('utr',''),t.get('date',''),t['amount']),t)
+  debits=list(negative.values()); debit_utrs=sorted({t['utr'] for t in debits if t.get('utr')})
+  debit_amount=sum(t['amount'] for t in debits)/100 if debits else None
+  return_ids={p['return_id'] for p in core if p.get('return_id')}
+  receipt_flag=any(p.get('return_received_flag','').lower()=='yes' for p in core)
+  condition=latest(core,'return_condition',('elites','monthly'))
+  bad_condition=bool(condition and condition.lower() not in ('good','ok','sellable','fresh','pass'))
+  review_identity=bool(claim_awbs['awb_review'] or len(return_ids)>1 or any(len({p['ids'][k] for p in core if p['ids'].get(k)})>1 for k in ('line','seller')))
+  action=''
+  if debits:
+   if review_identity:action='Review multiple shipment / return IDs'
+   elif recv and bad_condition:action='Review received condition'
+   elif recv:action='No missing-return claim'
+   elif receipt_flag:action='Review receipt date missing'
+   elif isreturn or lost:action='Missing return / loss - claim review'
+   else:action='Review deduction - no return evidence'
+   if payment_conflict:exc(core[0],'Negative payment allocation disagrees with software evidence')
+  debit_fields={'deduction_amount':debit_amount,'deduction_count':len(debits),'deduction_utr':', '.join(debit_utrs),'deduction_date':max((t.get('date','') for t in debits),default=''),'deduction_action':action,'deduction_payment_review':'Allocation mismatch' if payment_conflict else 'Missing UTR' if any(not t.get('utr') for t in debits) else 'Reported debit; not bank verified' if debits else '', 'software_deduction_amount':sum(t['amount'] for t in software_debits)/100 if software_debits else None,'allocation_deduction_amount':sum(t['amount'] for t in allocation_debits)/100 if allocation_debits else None}
+  if claim is not None:claim.update(debit_fields,return_received=recv)
   ut=sorted({t['utr'] for t in tx+al if t.get('utr')}); portal=sorted(set(ut)&portal_utrs); bank=sorted(set(ut)&bank_verified)
   for p in al:
    if p.get('utr') and p.get('amount') is not None:alloc_sums[p['utr']]+=p['amount']
   payment='No transaction evidence' if not ut else 'UTR in settlement' if portal else 'Software UTR only'
   if bank:payment='Bank UTR matched; allocation pending'
   row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':anchor,'return_received':recv,'pickup':pickup,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  row.update(debit_fields)
+  if debits:
+   clock,days,left,opens,deadline=claim_clock(anchor,asof) if (isreturn or lost) and not recv else ('',None,None,'','')
+   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':anchor,'return_received':recv,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
   order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'events':[{'source':p['source'],'file_id':p.get('_import'),'row':p.get('_row'),'fields':{k:v for k,v in p.items() if not k.startswith('_') and v not in ('',None,[],{})}} for p in g]}
   if odate:
-   c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv)
+   c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv);c['deducted_orders']+=bool(debits);c['deduction_paise']+=sum(t['amount'] for t in debits)
   if city:cities[city]+=1
  # Explicit allocation must balance to bank-verified settlement total; no false paid label from UTR alone.
  verified_totals={s['utr']:round(s['portal_amount']*100) for s in settlements if s['status']=='Bank matched'}
  for row,al in provisional:
   if al and all(p['utr'] in verified_totals and alloc_sums[p['utr']]==verified_totals[p['utr']] for p in al):row['payment']='Allocated & bank matched'
  order_rows.sort(key=lambda r:(r['order_date'],r['order']),reverse=True); claim_rows.sort(key=lambda r:(r['days_left'] is None,r['days_left'] or 0)); settlements.sort(key=lambda x:x['date'],reverse=True)
- return {'orders':order_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**c} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
+ deduction_rows.sort(key=lambda r:(r['days_left'] is None,r['days_left'] or 0,r['order']))
+ return {'orders':order_rows,'deductions':deduction_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**{k:v for k,v in c.items() if k!='deduction_paise'},'deduction_amount':c['deduction_paise']/100} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
 @lru_cache(maxsize=2)
 def cached(scope,revision,asof):
  with engine.connect() as c:
