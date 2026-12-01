@@ -6,6 +6,7 @@ from dateutil import parser
 from openpyxl import load_workbook
 from sqlalchemy import select, insert, update, func
 from app.db import engine, imports, evidence, now
+from app.ledger import source_amounts, PORTAL_FIELDS, MONTHLY_FIELDS, ELITE_PART_FIELDS
 MAX_FILE=45*1024*1024; MAX_EXPAND=180*1024*1024; MAX_ROWS=180000
 NULLS={'','-','nan','none','null','n/a','na','nat'}
 def norm(s):return re.sub(r'[^a-z0-9]+','_',str(s or '').strip().lower()).strip('_')
@@ -81,7 +82,7 @@ def normalize(kind,r):
   p.update(sku=g('sku'),calculated_self_cost=money(g('calculated_on_self_cost')),user_defined_self_cost=money(g('user_defined_self_cost')))
  elif kind=='portal_payment':
   ids(release=i('order_release_id'),line=i('order_line_id'),seller=i('seller_order_id'))
-  p.update(utr=i('neft_ref'),amount=money(g('settled_amount')),precise_amount=g('settled_amount'),date=d('payment_date'),return_id=i('return_id'),payment_type=g('order_type'),row_fingerprint=hashlib.sha256(json.dumps({k:val(v) for k,v in r.items()},sort_keys=True).encode()).hexdigest())
+  p.update(utr=i('neft_ref'),amount=money(g('settled_amount')),precise_amount=g('settled_amount'),date=d('payment_date'),return_id=i('return_id'),payment_type=g('order_type'),financial_fields=source_amounts(r,PORTAL_FIELDS),payment_ref=i('payment_id','transaction_id'),invoice_no=i('invoice_no','invoice_number'),row_fingerprint=hashlib.sha256(json.dumps({k:val(v) for k,v in r.items()},sort_keys=True).encode()).hexdigest())
  elif kind=='elites_settlement':
   p.update(alias=g('alias'),utr=i('settlement_number') if i('settlement_number')!='-' else '',amount=money(g('actual_transfer_amount')),date=d('payment_date'),ref=i('settlement_number'),category='Elites monthly transfer (not bank statement)')
  elif kind=='return_delivery':
@@ -98,10 +99,10 @@ def normalize(kind,r):
   p.update(order_date=d('order_date'),status='Ready to ship')
  elif kind in ('elites','monthly'):
   ids(seller=i('reference_code','order_no'),line=i('sub_order_number','sub_order_no'),release=i('order_release_id'),fwd=i('sent_awb','fwd_awb'),reverse=i('return_awb'))
-  p.update(reco_order_status=g('reco_order_status'),order_date=d('order_date'),pickup=d('pickup_scan_datetime','pick_up_date'),delivered=d('forward_delivery_date','fwd_delivery_date'),cancel=d('cancellation_date','cancel_date') if (kind=='monthly' or g('is_cancelled').lower()=='yes') else '',return_created=d('return_date'),return_type=g('return_type'),return_received=d('return_received_date','received_date') if kind=='monthly' or g('return_is_received').lower()=='yes' else '',return_received_flag=g('return_is_received'),return_delivered=d('return_delivered_date','rtn_delivered_date'),return_reason=g('return_reason'),return_condition=g('return_condition','rtn_condition'),payment_status=g('payment_status'),transactions=[])
+  p.update(invoice_no=i('invoice_no','invoice_number'),financial_fields=source_amounts(r,MONTHLY_FIELDS if kind=='monthly' else ('selling_price','supplier_transfer_price','total_amount','order_amount','nsv','net_sales_value')),reco_order_status=g('reco_order_status'),order_date=d('order_date'),pickup=d('pickup_scan_datetime','pick_up_date'),delivered=d('forward_delivery_date','fwd_delivery_date'),cancel=d('cancellation_date','cancel_date') if (kind=='monthly' or g('is_cancelled').lower()=='yes') else '',return_created=d('return_date'),return_type=g('return_type'),return_received=d('return_received_date','received_date') if kind=='monthly' or g('return_is_received').lower()=='yes' else '',return_received_flag=g('return_is_received'),return_delivered=d('return_delivered_date','rtn_delivered_date'),return_reason=g('return_reason'),return_condition=g('return_condition','rtn_condition'),payment_status=g('payment_status'),transactions=[])
   for j in range(1,6) if kind=='elites' else [0]:
    pre=f'payment_{j}_' if j else ''; txn=i(pre+'transaction_id'); amt=money(g(pre+'final_settlement' if j else 'final_sett_amt')); day=d(pre+'date' if j else 'payment_date')
-   if amt is not None and (txn or amt<0):p['transactions'].append({'utr':txn,'amount':amt,'date':day,'status':g(pre+'status','payment_status'),'slot':j})
+   if amt is not None and (txn or amt<0):p['transactions'].append({'utr':txn,'amount':amt,'date':day,'status':g(pre+'status','payment_status'),'slot':j,'charges':source_amounts(r,ELITE_PART_FIELDS,pre) if j else {}})
  elif kind=='tax_sales':
   ids(release=i('sale_order_code'),order_fk=i('order_code'),seller=i('seller_order_id'),fwd=i('tracking_no'));p.update(order_date=d('order_created_date'),status='',amount=money(g('total_amount')))
  elif kind=='spf':

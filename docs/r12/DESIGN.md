@@ -1,0 +1,6 @@
+# Design system
+Retain R11 HTML/CSS/JS day/night theme, Font Awesome-compatible existing icons, layout and collapsible navigation. Use responsive cards and compact tables, never squeeze long AWBs to one character per line. Preserve current view and filters on refresh. Default task: inspect Order Journey, click View, select Payments / Claim and return.
+
+Money trail: three cards (Myntra net, Elites net, optional bank confirmation). Report match and bank confirmation are distinct status labels. Green = verified match in that particular layer, amber = incomplete or review, red = observed mismatch. No color-only communication. Show data source and label, with signed amounts, original order date and actual settlement date. Missing values display Not supplied or dash, not zero. Keep fee details in expandable sections per source/UTR; source gross values may repeat across payment splits and must not be added indiscriminately. On mobile stack cards, preserve readable text; keep keyboard focus visible and native disclosure controls. Existing upload feedback and pagination retained.
+
+Payout page keeps four R11 amount cards and adds bank-confirmed total and optional CSV template. No bank statement is required for two-source reconciliation.

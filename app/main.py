@@ -117,9 +117,9 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
   ages=[r['return_age'] for r in rows if r.get('return_age') is not None];left=[r['days_left'] for r in rows if r.get('days_left') is not None]
   return {'counts':counts,'courier_review':sum(r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','') for r in rows),'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
  if view in ('payment_orders','payment_transactions'):
-  rows=s[view];return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'payment_months':s['payment_months'],'deductions':0}
- if view=='settlements':return {'total':len(s['settlements']),'counts':Counter(r.get('transfer_status') or r['status'] for r in s['settlements']),'monthly_totals':monthly_totals(s['settlements']),'deductions':0}
- if view=='journey':return {'total':len(s['orders']),'counts':Counter(r['status'] for r in s['orders']),'deductions':0}
+  rows=s[view];return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'payment_months':s['payment_months'],'bank_counts':Counter(r.get('bank_status','') for r in rows if r.get('bank_status')),'deductions':0}
+ if view=='settlements':return {'total':len(s['settlements']),'counts':Counter(r.get('transfer_status') or r['status'] for r in s['settlements']),'monthly_totals':monthly_totals(s['settlements']),'bank_counts':Counter(r.get('bank_status','') for r in s['settlements'] if r.get('bank_status')),'deductions':0}
+ if view=='journey':return {'total':len(s['orders']),'counts':Counter(r['status'] for r in s['orders']),'bank_counts':Counter(r.get('bank_status','') for r in s['orders'] if r.get('bank_status')),'deductions':0}
  if view=='followups':
   rows=followup_rows(s);return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'deductions':0}
  if view=='dashboard':
@@ -130,7 +130,7 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
 @app.get('/api/summary')
 def summary(scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));c=Counter(r['status'] for r in s['orders']); cl=claim_list(scope,s);cc=Counter(r['status'] for r in cl if r['workflow']=='Open');p=Counter(r['status'] for r in s['settlements']);last=max((r['date'] for r in s['settlements'] if r['portal_amount'] is not None and r['date']),default='');next_est=(date.fromisoformat(last)+timedelta(days=3)).isoformat() if last else ''
- return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6],'payment_counts':Counter(r['status'] for r in s['payment_orders']),'payout_totals':monthly_totals(s['settlements'])}
+ return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r.get('bank_status')=='Bank payout confirmed'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6],'payment_counts':Counter(r['status'] for r in s['payment_orders']),'payout_totals':monthly_totals(s['settlements'])}
 @app.get('/api/order/{key}')
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=order_detail(scope,key,s)
@@ -185,7 +185,7 @@ def journey_projection(s):
   asof=today();stats=benchmarks(s['orders'],asof); paystats=payment_benchmarks(s['orders'],asof); result=[]
   for r in s['orders']:
    r=journey_row(r);j=journey(r,stats,asof);est={e['phase']:e['expected'] for e in j['estimates']}
-   result.append(dict({k:r.get(k,'') for k in ('key','order','platform','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','journey_review','reco_order_status','reco_label','payment_status','payment_date','payment_age_days','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
+   result.append(dict({k:r.get(k,'') for k in ('key','order','platform','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','invoice_no','payment_refs','journey_review','reco_order_status','reco_label','payment_status','bank_status','bank_credit_date','payment_date','payment_age_days','return_age','claim_days_left','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
   _projection_snapshot=token;_projection_journey=result
   return result
 def followup_rows(s):
@@ -223,12 +223,12 @@ def filtered(rows,q='',day='',status='',month='',month_field='order_date'):
  if day:rows=[r for r in rows if r.get(month_field,r.get('date',''))==day]
  if status=='Courier receipt review':rows=[r for r in rows if r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','')]
  elif status=='Payment not verified':rows=[r for r in rows if r.get('status') in ('Myntra payment missing','Elites payment missing','UTR not matched','Payment amount mismatch','No payment evidence','Payment review required','Partial payment match','Unlinked Myntra payment')]
- elif status:rows=[r for r in rows if r.get('transfer_status')==status or r.get('next_action')==status or (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
+ elif status:rows=[r for r in rows if r.get('bank_status')==status or r.get('transfer_status')==status or r.get('next_action')==status or (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
  return rows
 @app.get('/api/table/{view}')
 def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),month:str='',_=Depends(auth)):
  if view not in VIEWS:raise HTTPException(404)
- rows=filtered(get_rows(view,scope),q,day,status,month,'date' if view in ('payment_transactions','settlements') else 'order_date');return {'rows':[{k:v for k,v in r.items() if k!='payment_entries'} for r in rows[(page-1)*size:page*size]],'total':len(rows),'page':page,'size':size}
+ rows=filtered(get_rows(view,scope),q,day,status,month,'date' if view in ('payment_transactions','settlements') else 'order_date');return {'rows':[{k:v for k,v in r.items() if k not in ('payment_entries','financial_sources','claim_payments','explicit_nsv')} for r in rows[(page-1)*size:page*size]],'total':len(rows),'page':page,'size':size}
 @app.get('/api/dashboard-page')
 def dashboard_page(scope:str='seller-27670',batch_page:int=Query(1,ge=1),_=Depends(auth)):
  return {'summary':summary(scope,_),'claims':insights('claims',scope,_),'imports':insights('imports',scope,_),'batches':table('batches',scope,'','','',batch_page,5,'',_)}
@@ -257,7 +257,7 @@ def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',m
  if view not in VIEWS|{'all'}:raise HTTPException(404)
  w=Workbook(write_only=True)
  for name in (sorted(VIEWS) if view=='all' else [view]):
-  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name in ('payment_transactions','settlements') else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r if k not in ('payment_entries','myntra_periods','elites_periods') and (name!='settlements' or k not in ('bank_amount','portal_amount','difference','status','lines')))) or ['No records']
+  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name in ('payment_transactions','settlements') else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r if k not in ('payment_entries','myntra_periods','elites_periods','financial_sources','claim_payments','explicit_nsv') and (name!='settlements' or k not in ('portal_amount','difference','status','lines')))) or ['No records']
   from openpyxl.utils import get_column_letter
   ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=f'A1:{get_column_letter(len(headers))}{len(rows)+1}'
   for i,h in enumerate(headers,1):ws.column_dimensions[get_column_letter(i)].width=min(46,max(14,len(h)+3))

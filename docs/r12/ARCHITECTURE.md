@@ -1,0 +1,6 @@
+# Architecture
+Keep FastAPI, SQLAlchemy, PostgreSQL in Railway, SQLite in local tests, openpyxl/CSV, plain HTML/CSS/JS. No extra dependencies. Existing auth, import limits, duplicate hash, scoped evidence, cached snapshot and paginated APIs remain.
+
+Flow: files -> parser (app/importer.py) -> imports/evidence -> reconciliation (app/reconcile.py) -> per-release signed UTR match (app/payment_match.py) -> payout and bank comparison (app/ledger.py) -> order detail/payout projections (app/main.py) -> UI (app/static/r4.js, r12.css). Hash maps group UTRs and index order IDs/AWBs; bank lookup O(P+B+E) for payouts, bank rows, linked entries, ignoring sorting. Decimal arithmetic used for normalized settlements; raw fractional-paise fields preserved as decimal strings. No fuzzy join on amount alone, shared UTR, or invoice alone. References available for lookup, not necessarily unique order keys.
+
+Original sources remain available. Optional backfill only adds missing financial metadata to validated source row IDs, never updates existing normalized order or transaction amount/date. Run without concurrent imports; dry run, backup, apply, restart. Cache is process-local; new imports invalidate revision, backfill requires restart. Deployment uses existing Railway configuration; no new environment variables. Full load testing and production security review remain pending.

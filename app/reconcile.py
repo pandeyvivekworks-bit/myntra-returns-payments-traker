@@ -6,7 +6,8 @@ from threading import RLock
 from sqlalchemy import select,func
 from app.db import engine,imports,evidence,claims
 from app.payment_match import compare, normalize_utr
-from app.pipeline import enrich_order, scope_settlements
+from app.pipeline import enrich_order, scope_settlements, WORKSPACE_PAYOUT_ALIAS
+from app.ledger import order_financials, bank_reconcile
 from app.marketplace import select_evidence
 from app.spf_policy import clock as claim_clock, policy_fields, START, END
 from zoneinfo import ZoneInfo
@@ -27,7 +28,7 @@ def latest(rows,field,preferred=()):
   for p in reversed(rows):
    if p['source']==k and present(p,field):return p[field]
  return next((p[field] for p in reversed(rows) if present(p,field)),'')
-def reconcile(rows,asof,compact_details=False):
+def reconcile(rows,asof,compact_details=False,payout_alias=None):
  groups={}; idx=defaultdict(set); exceptions=[]; rest=[]; scopes=set();
  def exc(p,msg):exceptions.append({'source':p['source'],'reason':msg,'ids':' | '.join(p['ids'].values()),'file_id':p.get('_import'),'row':p.get('_row'),'order':p['ids'].get('release',''),'forward_awb':p['ids'].get('fwd',''),'return_awb':p['ids'].get('reverse',''),'return_id':p.get('return_id','')})
  def add(key,p):
@@ -105,7 +106,7 @@ def reconcile(rows,asof,compact_details=False):
    exc(p,'Myntra payment has no unique order match');unmatched_portal[(release,p['ids'].get('line',''),p['ids'].get('seller',''))][p['row_fingerprint']]=p;continue
   if kind in ('settlements','bank'):
    if not utr:exc(p,'Missing UTR; no automatic match');continue
-   (payments if kind=='settlements' else banks)[utr].append(p);continue
+   (payments if kind=='settlements' else banks)[normalize_utr(utr)].append(p);continue
   if kind=='statewise':statewise.append(p);continue
   if kind not in ('spf','pod','allocation'):continue
   if kind=='pod':
@@ -263,6 +264,7 @@ def reconcile(rows,asof,compact_details=False):
   if debits:
    clock,days,left,opens,deadline=(claim['status'],claim['age'],claim['days_left'],claim['opens'],claim['deadline']) if claim else ('',None,None,'','')
    deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_id':row['return_id'],'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':claim['opens_in'] if claim else None,'return_received':recv,'return_pod_date':return_pod_date,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
+  row.update(order_financials(core,list(portal_by_order[key].values()),list(spf[key].values())))
   row['reco_order_status']=latest(core,'reco_order_status',('monthly',))
   enrich_order(row,asof)
   order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'event_ids':[p['_id'] for p in g]} if compact_details else {'order':row,'events':[event_view(p) for p in g]}
@@ -279,6 +281,10 @@ def reconcile(rows,asof,compact_details=False):
   if r is None:
    r={'utr':u,'date':max((p.get('date','') for p in ps+es),default=''),'portal_amount':None,'bank_amount':None,'difference':None,'status':'Bank evidence missing','lines':0};settlements.append(r)
   r.update(myntra_transfer_date=max((p.get('date','') for p in ps),default=''),elites_transfer_date=max((p.get('date','') for p in es),default=''),myntra_periods=sorted({p.get('date','')[:7] for p in ps if p.get('date')}),elites_periods=sorted({p.get('date','')[:7] for p in es if p.get('date')}),elites_alias=', '.join(sorted({p.get('alias','') for p in es}-{''})),myntra_item_amount=rupees(pv),elites_transfer_amount=rupees(ea),transfer_difference=rupees(pv-ea) if pv is not None and ea is not None else None,transfer_status='Transfer report conflict' if len(ev)>1 else 'UTR total matched' if pv is not None and ea is not None and abs(Decimal(str(rupees(pv)))-ea)<=Decimal('.01') else 'Transfer amount differs' if pv is not None and ea is not None else 'Myntra detail missing' if pv is None else 'Elites transfer missing')
+ bank_reconcile(settlements,banks,all_portal,order_rows,payout_alias)
+ claim_index={r['key']:r for r in order_rows}
+ for cl in claim_rows:
+  r=claim_index[cl['case_key']];cl.update(claim_reported_amount=r['claim_reported_amount'],claim_payments=r['claim_payments'])
  # Explicit allocation must balance to bank-verified settlement total; no false paid label from UTR alone.
  verified_totals={s['utr']:round(s['portal_amount']*100) for s in settlements if s['status']=='Bank matched'}
  for row,al in provisional:
@@ -300,11 +306,11 @@ def reconcile(rows,asof,compact_details=False):
   if not old or r['status']=='AWB matched':merged_pod[pk]=r
  pod=list(merged_pod.values())
  pod.sort(key=lambda r:(r['date'],r['type'],r['awb']),reverse=True)
- payment_orders=[{k:v for k,v in r.items() if k in ('key','order','order_date','order_line_id','sku','quantity','alias','forward_awb','return_awb','return_id','payment_status','myntra_utr','elites_utr','matched_utr','myntra_amount','elites_amount','matched_credit_amount','matched_debit_amount','matched_net_amount','payment_difference','payment_match_count','payment_date','payment_note','reco_order_status','reco_label','payment_age_days','next_action')} | {'status':r['payment_status'],'order_status':r['status']} for r in order_rows]
+ payment_orders=[{k:v for k,v in r.items() if k in ('key','order','order_date','order_line_id','sku','quantity','alias','forward_awb','return_awb','return_id','payment_status','myntra_utr','elites_utr','matched_utr','myntra_amount','elites_amount','matched_credit_amount','matched_debit_amount','matched_net_amount','payment_difference','payment_match_count','payment_date','payment_note','reco_order_status','reco_label','payment_age_days','next_action','bank_status','bank_credit_date','invoice_no','payment_refs','order_value','claim_reported_amount')} | {'status':r['payment_status'],'order_status':r['status']} for r in order_rows]
  payment_transactions=[]
  for r in order_rows:
   for e in r['payment_entries']:
-   payment_transactions.append(dict({k:v for k,v in e.items() if k not in ('myntra_parts','elites_parts')},**{k:r.get(k,'') for k in ('key','order','order_line_id','order_date','forward_awb','return_awb','return_id','sku','quantity')},date=e['myntra_date'] or e['elites_date']))
+   payment_transactions.append(dict({k:v for k,v in e.items() if k not in ('myntra_parts','elites_parts')},**{k:r.get(k,'') for k in ('key','order','order_line_id','order_date','forward_awb','return_awb','return_id','sku','quantity','invoice_no','payment_refs')},date=e['myntra_date'] or e['elites_date']))
  for (release,line,seller),ps in unmatched_portal.items():
   x=compare([],list(ps.values()),'',identity_conflict=True,coverage_months=coverage_months);entries=x.pop('payment_entries',[]);payment_orders.append(dict(x,key='',order=release or line or seller or 'Unknown order',order_line_id=line,status='Unlinked Myntra payment',order_date='',forward_awb='',return_awb='',return_id=', '.join(sorted({p.get('return_id','') for p in ps.values()}-{''}))))
   for e in entries:payment_transactions.append(dict({k:v for k,v in e.items() if k not in ('myntra_parts','elites_parts')},key='',order=release or line or seller or 'Unknown order',order_line_id=line,order_date='',forward_awb='',return_awb='',return_id=payment_orders[-1]['return_id'],date=e['myntra_date'] or e['elites_date'],status='Unlinked Myntra payment'))
@@ -341,7 +347,7 @@ def cached(scope,revision,asof,marketplace="all"):
  rows=select_evidence(rows,marketplace)
  file_ids={p['_import'] for p in rows}
  costs=[dict(sku=p.get('sku',''),calculated_self_cost=(p['calculated_self_cost']/100 if p.get('calculated_self_cost') is not None else None),user_defined_self_cost=(p['user_defined_self_cost']/100 if p.get('user_defined_self_cost') is not None else None),file_id=p['_import'],row=p['_row'],platform=p.get('platform')) for p in rows if p['source']=='sku_cost']
- s=reconcile(rows,date.fromisoformat(asof),compact_details=True);s['sku_costs']=costs;s['source_file_ids']=file_ids;s['settlements']=scope_settlements(s['settlements'],scope);s['_revision_token']=(scope,revision,asof,marketplace);return s
+ s=reconcile(rows,date.fromisoformat(asof),compact_details=True,payout_alias=WORKSPACE_PAYOUT_ALIAS.get('seller-27670') if scope.startswith('archive-seller-27670-') else WORKSPACE_PAYOUT_ALIAS.get(scope));s['sku_costs']=costs;s['source_file_ids']=file_ids;s['settlements']=scope_settlements(s['settlements'],scope);s['_revision_token']=(scope,revision,asof,marketplace);return s
 _snapshot_lock=RLock()
 _cached_key=None
 def snapshot(scope,marketplace="all"):

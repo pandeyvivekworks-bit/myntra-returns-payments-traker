@@ -57,7 +57,7 @@ def monthly_totals(settlements):
             ar=[r for r in el if (r.get('elites_alias') or 'Unspecified alias')==alias]
             am=[r for r in ar if r.get('transfer_status')=='UTR total matched' and period(r,'myntra')==month]
             aliases.append(dict(alias=alias,elites=total('elites_transfer_amount',ar),matched=total('elites_transfer_amount',am),utrs=len(ar),matched_utrs=len(am)))
-        out.append(dict(month=month,myntra=total('myntra_item_amount',mp),elites=total('elites_transfer_amount',el),matched_myntra=total('myntra_item_amount',matched),matched_elites=total('elites_transfer_amount',matched),aliases=aliases,matched_utrs=len(matched),myntra_utrs=len(mp),elites_utrs=len(el),elites_without_myntra=total('elites_transfer_amount',[r for r in el if r.get('transfer_status')=='Myntra detail missing'])))
+        out.append(dict(month=month,myntra=total('myntra_item_amount',mp),elites=total('elites_transfer_amount',el),matched_myntra=total('myntra_item_amount',matched),matched_elites=total('elites_transfer_amount',matched),aliases=aliases,matched_utrs=len(matched),myntra_utrs=len(mp),elites_utrs=len(el),bank_confirmed=total('bank_amount',[r for r in matched if r.get('bank_status')=='Bank payout confirmed']),bank_confirmed_utrs=sum(r.get('bank_status')=='Bank payout confirmed' for r in matched),elites_without_myntra=total('elites_transfer_amount',[r for r in el if r.get('transfer_status')=='Myntra detail missing'])))
     return out
 
 # Current workspace is dedicated to TWINS. Other workspace mappings can be added
