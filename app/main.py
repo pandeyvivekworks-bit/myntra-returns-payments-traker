@@ -1,4 +1,4 @@
-import os, secrets, io, json, re, hmac
+import os, secrets, io, json, re, hmac, csv
 from pathlib import Path
 from datetime import date,timedelta,datetime
 from zoneinfo import ZoneInfo
@@ -101,6 +101,28 @@ def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=s['details'].get(key)
  if not d:raise HTTPException(404,'Order not found')
  return d
+@app.post('/api/pod/confirm-receipt')
+async def confirm_pod_receipt(request:Request,scope:str='seller-27670',_=Depends(auth)):
+ scope_ok(scope); data=await request.json()
+ if not isinstance(data,dict) or data.get('confirmed') is not True:raise HTTPException(400,'Physical receipt confirmation required')
+ key,awb,pod_day,receipt_day=(str(data.get(k,'')) for k in ('key','awb','pod_date','receipt_date'))
+ try:received=date.fromisoformat(receipt_day)
+ except ValueError:raise HTTPException(400,'Valid receipt date required')
+ if received>today():raise HTTPException(400,'Receipt date cannot be in the future')
+ s=await run_in_threadpool(snapshot,scope)
+ matches=[r for r in s['pod'] if r['key']==key and r['awb']==awb and r['date']==pod_day and r['type']=='return' and r['status']=='Receipt verification pending']
+ if len(matches)!=1:raise HTTPException(409,'No unique pending return POD. Refresh and verify evidence.')
+ row=matches[0]; detail=s['details'].get(key)
+ if not detail:raise HTTPException(409,'Order not found')
+ order=detail['order']; fields=[e['fields'] for e in detail['events'] if e['source']!='pod']
+ # Order-level receipt is not safe for multiple shipments or separate return IDs.
+ for k in ('fwd','reverse','line','seller'):
+  if len({f.get('ids',{}).get(k) for f in fields if f.get('ids',{}).get(k)})>1:raise HTTPException(409,'Multiple shipment identifiers; verify in Review Queue before confirming')
+ if len({f.get('return_id') for f in fields if f.get('return_id')})>1:raise HTTPException(409,'Multiple returns; manual review required')
+ if order.get('return_created') and receipt_day<order['return_created']:raise HTTPException(400,'Receipt precedes recorded return creation')
+ buf=io.StringIO();w=csv.writer(buf);w.writerow(['AWB','POD Type','POD Date','POD Reference','Platform','POD Match Method']);w.writerow([awb,'return',received.isoformat(),f'Physical receipt confirmed from source {row["file_id"]}, POD date {pod_day}',row['platform'],row['match_method']])
+ results=await run_in_threadpool(ingest,scope,'receipt-confirmation.csv',buf.getvalue().encode('utf-8'))
+ return results[0]
 @app.get('/api/imports/{id}/file')
 def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  with engine.connect() as c:r=c.execute(select(imports.c.name,imports.c.data).where(imports.c.id==id,imports.c.scope==scope_ok(scope))).first()

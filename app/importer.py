@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 from dateutil import parser
 from openpyxl import load_workbook
-from sqlalchemy import select, insert
+from sqlalchemy import select, insert, update, func
 from app.db import engine, imports, evidence, now
 MAX_FILE=45*1024*1024; MAX_EXPAND=180*1024*1024; MAX_ROWS=180000
 NULLS={'','-','nan','none','null','n/a','na','nat'}
@@ -42,9 +42,28 @@ def rows_for(name,b):
   w=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
   try:
    for sheet in w.worksheets:
+    if tracking_pod_name(name):sheet.reset_dimensions()
     it=sheet.values; head=[norm(h) for h in next(it,[])]; yield head,(dict(zip(head,row)) for row in it)
   finally:w.close()
  else: raise ValueError('Unsupported report type')
+
+def tracking_pod_name(name):
+ m=re.match(r'^(PICKUPS|RETURNS)_(\d{4}-\d{2}-\d{2})(?:_|\.)',PurePosixPath(name).name,re.I)
+ if not m:return None
+ try:day=date.fromisoformat(m[2]).isoformat()
+ except ValueError:return None
+ return ('pickup' if m[1].lower()=='pickups' else 'return',day)
+
+def tracking_pod(name,h):
+ return tracking_pod_name(name) if set(h)-{''}=={'tracking_id'} else None
+
+def normalize_tracking_pod(name,r,info):
+ typ,day=info
+ awb=ident(r.get('tracking_id')).upper()
+ if not re.fullmatch(r'[A-Z0-9-]{3,100}',awb):raise ValueError('Invalid Tracking ID in POD')
+ p=normalize('pod',{'awb':awb,'pod_type':typ,'pod_date':day,'pod_reference':name})
+ p.update(platform='unknown',receipt_unverified=True,tracking_only=True)
+ return p
 
 def classify(h):
  h=set(h)
@@ -80,7 +99,8 @@ def normalize(kind,r):
  elif kind=='settlements':p.update(utr=i('utr'),amount=money(g('settlement_amount')),date=d('settlement_date'),category=g('settlement_type'),ref=g('invoice_ref'),description=g('settlement_description'))
  elif kind=='bank':p.update(utr=i('utr'),amount=money(g('credit_amount')),date=d('credit_date'),ref=g('bank_transaction_id'))
  elif kind=='pod':
-  typ=g('pod_type').lower(); ids(**({'reverse':i('awb')} if typ=='return' else {'fwd':i('awb')}));p.update(pod_type=typ,date=d('pod_date'),ref=g('pod_reference'))
+  typ=g('pod_type').lower(); ids(**({'reverse':i('awb')} if typ=='return' else {'fwd':i('awb')}));p.update(pod_type=typ,date=d('pod_date'),ref=g('pod_reference'));
+  if g('pod_match_method')=='RTO forward AWB':p['allow_rto_forward']=True
  elif kind=='cancellation':ids(release=i('order_id'),line=i('order_line_id'),fwd=i('forward_awb'));p.update(cancel=d('cancelled_date'),order_date=d('order_date'),status='Cancelled')
  elif kind=='allocation':ids(release=i('order_id'),line=i('order_line_id'),fwd=i('forward_awb'));p.update(utr=i('utr'),amount=money(g('net_amount')),date=d('payment_date'),ref=g('allocation_id'))
  elif kind=='statewise':p.update(state=g('state'),total_orders=g('total_orders'),total_returns=g('total_returns'))
@@ -90,24 +110,30 @@ def ingest_one(scope,name,b):
  if len(b)>MAX_FILE:raise ValueError('File exceeds 45 MiB')
  digest=hashlib.sha256(b).hexdigest()
  with engine.begin() as c:
-  old=c.execute(select(imports.c.id).where(imports.c.scope==scope,imports.c.digest==digest)).first()
-  if old:return {'file':name,'status':'duplicate','rows':0}
+  old=c.execute(select(imports.c.id,imports.c.kind,imports.c.name).where(imports.c.scope==scope,imports.c.digest==digest).with_for_update()).first()
+  # Repair only previously unparsed tracking-list imports. Do not alter other evidence.
+  repair=bool(old and old.kind=='other' and tracking_pod_name(name) and not c.execute(select(evidence.c.id).where(evidence.c.import_id==old.id,evidence.c.scope==scope).limit(1)).first())
+  if old and not repair:return {'file':name,'status':'duplicate','rows':0}
   parsed=[]; kinds=set(); n=0
   if name.lower().endswith(('.csv','.xlsx')):
    for h,rows in rows_for(name,b):
-    kind=classify(h); kinds.add(kind)
+    info=tracking_pod(name,h); kind='pod' if info else classify(h); kinds.add(kind)
     for r in rows:
      if not any(val(v) for v in r.values()):continue
      n+=1
      if n>MAX_ROWS:raise ValueError('Too many rows')
-     if kind!='other':parsed.append((kind,n,normalize(kind,r)))
+     if kind!='other':parsed.append((kind,n,normalize_tracking_pod(name,r,info) if info else normalize(kind,r)))
   elif name.lower().endswith(('.pdf','.eml','.png','.jpg','.jpeg')):kinds.add('evidence_attachment')
   else:raise ValueError('Only CSV, XLSX, PDF, EML and image POD supported')
   label=', '.join(sorted(kinds)) or 'other'
-  pk=c.execute(insert(imports).values(scope=scope,name=name,digest=digest,kind=label,rows=n,created=now(),data=b)).inserted_primary_key[0]
+  if repair and (not parsed or label!='pod' or not all(p.get('tracking_only') for _,_,p in parsed)):
+   return {'file':name,'status':'duplicate','rows':0}
+  if repair:
+   pk=old.id; c.execute(update(imports).where(imports.c.id==pk).values(kind=label,rows=n))
+  else:pk=c.execute(insert(imports).values(scope=scope,name=name,digest=digest,kind=label,rows=n,created=now(),data=b)).inserted_primary_key[0]
   for start in range(0,len(parsed),1000):
    c.execute(insert(evidence),[dict(scope=scope,import_id=pk,row_no=i,kind=k,payload=json.dumps(p,ensure_ascii=False)) for k,i,p in parsed[start:start+1000]])
-  return {'file':name,'status':'saved','kind':label,'rows':n,'mapped':len(parsed)}
+  return {'file':name,'status':'saved','kind':label,'rows':n,'mapped':len(parsed),'recovered':repair}
 def ingest(scope,name,b):
  if not name.lower().endswith('.zip'):return [ingest_one(scope,name,b)]
  if len(b)>MAX_FILE:raise ValueError('ZIP exceeds 45 MiB')

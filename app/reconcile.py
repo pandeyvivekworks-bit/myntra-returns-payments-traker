@@ -75,6 +75,17 @@ def reconcile(rows,asof):
    vals={p['ids'][k] for p in g if p['ids'].get(k)}
    if len(vals)>1:exc(g[0],f'Release has multiple {k} identifiers; review line-level allocation')
  payments=defaultdict(list); banks=defaultdict(list); allocations=defaultdict(dict); spf=defaultdict(dict); pod=[]; statewise=[]; unassigned=[]
+ # Tracking-only attachments do not name a platform. Resolve AWBs across this seller workspace only.
+ all_awbs=defaultdict(set)
+ for (platform,role,awb),keys in idx.items():
+  if role in ('fwd','reverse'):all_awbs[(role,awb.upper())].update(keys)
+ pod_seen=set()
+ def pod_candidates(p,role):
+  awb=next(iter(p['ids'].values()),'').upper()
+  if p.get('platform')=='unknown':return set(all_awbs[(role,awb)])
+  return {k for k in all_awbs[(role,awb)] if k[0]==p['platform']}
+ def known_rto(key):
+  return any(p.get('rto') not in ('',None,*DATE_SENTINELS) or 'rto' in p.get('return_type','').lower() or 'courier' in p.get('return_type','').lower() for p in groups[key] if p['source'] in CORE)
  for p in later:
   kind=p['source']; utr=p.get('utr','')
   if kind in ('settlements','bank'):
@@ -83,16 +94,34 @@ def reconcile(rows,asof):
   if kind=='statewise':statewise.append(p);continue
   if kind not in ('spf','pod','allocation'):continue
   if kind=='pod':
-   if p.get('pod_type') not in ('pickup','return') or not p.get('date'):exc(p,'Invalid POD type/date');continue
-   cand=candidates(p,('reverse',) if p['pod_type']=='return' else ('fwd',))
+   typ=p.get('pod_type'); day=p.get('date'); awb=next(iter(p['ids'].values()),'')
+   if typ not in ('pickup','return') or not day or not awb:exc(p,'Invalid POD type/date');continue
+   tracking=bool(p.get('tracking_only')); rowkey=(typ,day,awb.upper(),p.get('platform'))
+   if rowkey in pod_seen:continue
+   pod_seen.add(rowkey)
+   cand=pod_candidates(p,'reverse' if typ=='return' else 'fwd'); method='Return AWB' if typ=='return' else 'Forward AWB'
+   # A return list can reuse the forward AWB for an RTO, but only if RTO evidence already exists.
+   if typ=='return' and (tracking or p.get('allow_rto_forward')):
+    forward=pod_candidates(p,'fwd')
+    if cand and forward-cand:cand=cand|forward
+    elif not cand and forward and any(known_rto(k) for k in forward):cand=forward;method='RTO forward AWB'
+   key=next(iter(cand)) if len(cand)==1 else None
+   if key:
+    groups[key].append(p)
+    status='Receipt verification pending' if tracking and typ=='return' else 'Pickup POD matched' if tracking else 'AWB matched'
+   else:
+    status='Ambiguous AWB - review' if cand else 'Unmatched AWB';exc(p,status)
+   # Show unmatched original POD rows too, not just successful matches.
+   if tracking or key:
+    pod.append({'key':compact_id('|'.join(key)) if key else '', 'order':key[2] if key else '', 'platform':key[0] if key else p['platform'],'awb':awb,'type':typ,'date':day,'status':status,'match_method':method if key else '', 'ref':p.get('ref',''),'file_id':p.get('_import')})
+   continue
   else:
    cand=candidates(p,STRONG)
    if not cand:cand=candidates(p,('fwd',))
   if len(cand)!=1:
    exc(p,'No unique order match');continue
   key=next(iter(cand));groups[key].append(p)
-  if kind=='pod':pod.append({'order':key[2],'awb':next(iter(p['ids'].values()),''),'type':p['pod_type'],'date':p['date'],'status':'AWB matched','ref':p.get('ref','')})
-  elif kind=='spf':spf[key][(p.get('utr'),p.get('issue'),p.get('date'),p.get('calculated'))]=p
+  if kind=='spf':spf[key][(p.get('utr'),p.get('issue'),p.get('date'),p.get('calculated'))]=p
   elif kind=='allocation':allocations[key][(utr,p.get('ref') or p.get('date'),p.get('amount'))]=p
  # Signed settlement lines keyed by invoice ref; conflicting duplicates block verification.
  settlements=[]; bank_verified=set(); portal_utrs=set(payments)
@@ -121,7 +150,8 @@ def reconcile(rows,asof):
   for p in g:
    if p['source']=='pod':
     if p.get('pod_type')=='pickup':pickup=pickup or p.get('date','')
-    if p.get('pod_type')=='return':recv=recv or p.get('date','')
+    if p.get('pod_type')=='return' and not p.get('receipt_unverified'):recv=recv or p.get('date','')
+  pickup_pod_date=max((p.get('date','') for p in g if p['source']=='pod' and p.get('pod_type')=='pickup'),default=''); return_pod_date=max((p.get('date','') for p in g if p['source']=='pod' and p.get('pod_type')=='return'),default='')
   isreturn=bool(typ or created or rto or recv or rstatus); isrto='rto' in typ.lower() or 'courier' in typ.lower() or bool(rto); reason='RTO' if isrto else 'Customer return' if isreturn else 'Lost shipment' if lost else ''
   status='Return received' if recv else 'RTO pending' if isrto else 'Return pending' if isreturn else 'Lost reported' if lost else 'Cancelled' if cancel or 'cancel' in rawstatus.lower() else 'Delivered' if delivered or rawstatus.lower()=='delivered' else 'In transit' if pickup or rawstatus.lower()=='shipped' else 'Ready to ship' if any(p['source']=='ready' for p in core) else 'Unconfirmed'
   # A return report's Delivered is not proof of seller possession. Contradictions stay reviewable.
@@ -131,7 +161,8 @@ def reconcile(rows,asof):
    clock,days,left,opens,deadline=claim_clock(anchor,asof)
    if rd or rstatus.lower() in ('ret delivered','delivered'):kind='Courier says delivered / receipt unverified'
    else:kind='Return not received' if isreturn else 'Lost shipment'
-   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
+   if return_pod_date:kind+='; return POD listed, physical receipt unverified'
+   claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':kind,'return_pod_date':return_pod_date,'anchor':anchor,'age':days,'opens':opens,'deadline':deadline,'days_left':left,'status':clock,'alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Provisional 60–120 day window; verify case-specific eligibility'})
   elif recv and (condition:=latest(core,'return_condition',('elites','monthly'))) and condition.lower() not in ('good','ok','sellable','fresh','pass'):
    claim_rows.append({'case_key':ref,'order':key[2],'order_date':odate,'type':reason,'reason':'Received condition: '+condition,'anchor':recv,'age':age(recv,asof),'opens':'','deadline':'','days_left':None,'status':'Policy review','alias':alias,**claim_awbs,'spf_evidence':len(spf[key]),'policy':'Received-date dispute; separate rule required'})
   if claim_rows and claim_rows[-1]['case_key']==ref:claim=claim_rows[-1]
@@ -179,11 +210,11 @@ def reconcile(rows,asof):
    if p.get('utr') and p.get('amount') is not None:alloc_sums[p['utr']]+=p['amount']
   payment='No transaction evidence' if not ut else 'UTR in settlement' if portal else 'Software UTR only'
   if bank:payment='Bank UTR matched; allocation pending'
-  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'pickup_pod_date':pickup_pod_date,'return_pod_date':return_pod_date,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
   row.update(debit_fields)
   if debits:
    clock,days,left,opens,deadline=claim_clock(anchor,asof) if (isreturn or lost) and not recv else ('',None,None,'','')
-   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':max(0,START-days) if days is not None else None,'return_received':recv,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
+   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':max(0,START-days) if days is not None else None,'return_received':recv,'return_pod_date':return_pod_date,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
   order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'events':[{'source':p['source'],'file_id':p.get('_import'),'row':p.get('_row'),'fields':{k:v for k,v in p.items() if not k.startswith('_') and v not in ('',None,[],{})}} for p in g]}
   if odate:
    c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv);c['deducted_orders']+=bool(debits);c['deduction_paise']+=sum(t['amount'] for t in debits)
@@ -194,6 +225,19 @@ def reconcile(rows,asof):
   if al and all(p['utr'] in verified_totals and alloc_sums[p['utr']]==verified_totals[p['utr']] for p in al):row['payment']='Allocated & bank matched'
  order_rows.sort(key=lambda r:(r['order_date'],r['order']),reverse=True); claim_rows.sort(key=lambda r:(r['days_left'] is None,r['days_left'] or 0)); settlements.sort(key=lambda x:x['date'],reverse=True)
  deduction_rows.sort(key=lambda r:(r['days_left'] is None,r['days_left'] or 0,r['order']))
+ # A later confirmed receipt is reflected on the original POD list as well.
+ by_key={r['key']:r for r in order_rows}
+ for r in pod:
+  if r['status']=='Receipt verification pending' and by_key.get(r['key'],{}).get('return_received'):r['status']='Order receipt recorded - verify parcel'
+  r['receipt_date']=by_key.get(r['key'],{}).get('return_received','') if r['type']=='return' else ''
+ # Multiple sources for the same physical event remain in evidence history, not duplicate display rows.
+ merged_pod={}
+ for r in pod:
+  pk=(r['type'],r['date'],r['awb'].upper(),r['key'] or r['platform'])
+  old=merged_pod.get(pk)
+  if not old or r['status']=='AWB matched':merged_pod[pk]=r
+ pod=list(merged_pod.values())
+ pod.sort(key=lambda r:(r['date'],r['type'],r['awb']),reverse=True)
  return {'orders':order_rows,'deductions':deduction_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**{k:v for k,v in c.items() if k!='deduction_paise'},'deduction_amount':c['deduction_paise']/100} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
 @lru_cache(maxsize=2)
 def cached(scope,revision,asof):
@@ -205,5 +249,5 @@ def cached(scope,revision,asof):
 _snapshot_lock=RLock()
 def snapshot(scope):
  with engine.connect() as c:
-  revision=c.execute(select(func.max(imports.c.id)).where(imports.c.scope==scope)).scalar() or 0
+  revision=(c.execute(select(func.max(imports.c.id)).where(imports.c.scope==scope)).scalar() or 0,c.execute(select(func.max(evidence.c.id)).where(evidence.c.scope==scope)).scalar() or 0)
  with _snapshot_lock:return cached(scope,revision,today().isoformat())
