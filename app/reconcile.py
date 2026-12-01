@@ -5,10 +5,11 @@ import hashlib,json,os,sys
 from threading import RLock
 from sqlalchemy import select,func
 from app.db import engine,imports,evidence,claims
+from app.payment_match import compare, normalize_utr
 from app.spf_policy import clock as claim_clock, policy_fields, START, END
 from zoneinfo import ZoneInfo
 from datetime import datetime
-STRONG=('release','line','seller'); CORE={'orders','ready','elites','monthly','returns','tax_sales','cancellation'}
+STRONG=('release','line','seller'); CORE={'orders','ready','elites','monthly','returns','tax_sales','cancellation','return_delivery'}
 def today():return datetime.now(ZoneInfo('Asia/Kolkata')).date()
 def age(d,asof):return (asof-date.fromisoformat(d)).days if d else None
 def clean_status(s):return str(s or '').lower().strip()
@@ -26,7 +27,7 @@ def latest(rows,field,preferred=()):
  return next((p[field] for p in reversed(rows) if present(p,field)),'')
 def reconcile(rows,asof,compact_details=False):
  groups={}; idx=defaultdict(set); exceptions=[]; rest=[]; scopes=set();
- def exc(p,msg):exceptions.append({'source':p['source'],'reason':msg,'ids':' | '.join(p['ids'].values()),'file_id':p.get('_import'),'row':p.get('_row')})
+ def exc(p,msg):exceptions.append({'source':p['source'],'reason':msg,'ids':' | '.join(p['ids'].values()),'file_id':p.get('_import'),'row':p.get('_row'),'order':p['ids'].get('release',''),'forward_awb':p['ids'].get('fwd',''),'return_awb':p['ids'].get('reverse',''),'return_id':p.get('return_id','')})
  def add(key,p):
   g=groups.setdefault(key,[]);g.append(p)
   for k,v in p['ids'].items():
@@ -69,7 +70,7 @@ def reconcile(rows,asof,compact_details=False):
   for k in ('line','seller'):
    vals={p['ids'][k] for p in g if p['ids'].get(k)}
    if len(vals)>1:exc(g[0],f'Release has multiple {k} identifiers; review line-level allocation')
- payments=defaultdict(list); banks=defaultdict(list); allocations=defaultdict(dict); spf=defaultdict(dict); pod=[]; statewise=[]; unassigned=[]
+ all_portal=defaultdict(dict); portal_by_order=defaultdict(dict); unmatched_portal=defaultdict(dict); elites_transfers=defaultdict(list); payments=defaultdict(list); banks=defaultdict(list); allocations=defaultdict(dict); spf=defaultdict(dict); pod=[]; statewise=[]; unassigned=[]
  # Tracking-only attachments do not name a platform. Resolve AWBs across this seller workspace only.
  all_awbs=defaultdict(set)
  for (platform,role,awb),keys in idx.items():
@@ -83,6 +84,23 @@ def reconcile(rows,asof,compact_details=False):
   return any(p.get('rto') not in ('',None,*DATE_SENTINELS) or 'rto' in p.get('return_type','').lower() or 'courier' in p.get('return_type','').lower() for p in groups[key] if p['source'] in CORE)
  for p in later:
   kind=p['source']; utr=p.get('utr','')
+  if kind=='elites_settlement':
+   if utr:elites_transfers[normalize_utr(utr)].append(p)
+   else:exc(p,'Missing Elites transfer UTR')
+   continue
+  if kind=='portal_payment':
+   if utr:all_portal[normalize_utr(utr)][p['row_fingerprint']]=p
+   release=p['ids'].get('release',''); key=(p['platform'],'release',release)
+   # Prefer release; never attach on a shared UTR. A unique exact line can link a legacy order without release.
+   cand={key} if release and key in groups else candidates(p,('line',))
+   if len(cand)==1:
+    k=next(iter(cand)); g=groups[k]
+    conflict=(k[1]=='release' and release and k[2]!=release) or any(p['ids'].get(role) and (known:={x['ids'][role] for x in g if x['ids'].get(role)}) and p['ids'][role] not in known for role in ('line','seller'))
+    if not conflict:
+     fp=p['row_fingerprint']
+     if fp not in portal_by_order[k]:portal_by_order[k][fp]=p;g.append(p)
+     continue
+   exc(p,'Myntra payment has no unique order match');unmatched_portal[(release,p['ids'].get('line',''),p['ids'].get('seller',''))][p['row_fingerprint']]=p;continue
   if kind in ('settlements','bank'):
    if not utr:exc(p,'Missing UTR; no automatic match');continue
    (payments if kind=='settlements' else banks)[utr].append(p);continue
@@ -133,7 +151,7 @@ def reconcile(rows,asof,compact_details=False):
   status='Review conflict' if pc or bc or any(p['amount'] is None for p in ps+bs) else 'Bank only' if not ps else 'Bank evidence missing' if not bs else 'Bank matched' if expected==credit and expected>0 else 'Amount mismatch'
   if status=='Bank matched':bank_verified.add(u)
   settlements.append({'utr':u,'date':max([p.get('date','') for p in ps+bs],default=''),'portal_amount':expected/100 if ps else None,'bank_amount':credit/100 if bs else None,'difference':(credit-expected)/100 if ps and bs else None,'status':status,'lines':len(ps)})
- order_rows=[]; claim_rows=[]; deduction_rows=[]; details={}; cohort=defaultdict(Counter); cities=Counter(); alloc_sums=defaultdict(int); monthly_checks=[]; provisional=[]
+ coverage_months=sorted({p['date'][:7] for ps in all_portal.values() for p in ps.values() if p.get('date')}); order_rows=[]; claim_rows=[]; deduction_rows=[]; details={}; cohort=defaultdict(Counter); cities=Counter(); alloc_sums=defaultdict(int); monthly_checks=[]; provisional=[]
  for key,g in groups.items():
   g.sort(key=lambda p:p.get('_id',0)); core=[p for p in g if p['source'] in CORE]; ident={}
   for p in core:ident.update(p['ids'])
@@ -141,7 +159,7 @@ def reconcile(rows,asof,compact_details=False):
   fwd_awbs=sorted({p['ids']['fwd'] for p in core if p['ids'].get('fwd')}); return_awbs=sorted({p['ids']['reverse'] for p in core if p['ids'].get('reverse')})
   claim_awbs={'forward_awb':', '.join(fwd_awbs),'return_awb':', '.join(return_awbs),'awb_review':'Multiple AWBs; verify source evidence' if len(fwd_awbs)>1 or len(return_awbs)>1 else ''}
   ref=compact_id('|'.join(key)); odate=latest(core,'order_date',('orders','elites','ready','returns','tax_sales','monthly')); alias=latest(core,'alias',('elites','ready','monthly')); brand=latest(core,'brand',('orders','elites','ready','returns')); city=latest(core,'city',('orders','elites','ready')); state=latest(core,'state',('orders','elites','ready','tax_sales'))
-  pickup=latest(core,'pickup',('orders','elites','monthly','returns')); delivered=latest(core,'delivered',('orders','elites','monthly','returns')); cancel=latest(core,'cancel',('orders','elites','monthly','cancellation')); lost=latest(core,'lost'); rto=latest(core,'rto'); created=latest(core,'return_created',('returns','orders','monthly')); typ=latest(core,'return_type',('returns','elites','monthly')); recv=latest(core,'return_received',('elites','monthly')); rd=latest(core,'return_delivered',('elites','monthly')); rstatus=latest(core,'return_status',('returns',)); rawstatus=latest(core,'status',('orders','elites','monthly','ready','returns'))
+  pickup=latest(core,'pickup',('orders','elites','monthly','returns')); delivered=latest(core,'delivered',('orders','elites','monthly','returns')); cancel=latest(core,'cancel',('orders','elites','monthly','cancellation')); lost=latest(core,'lost'); rto=latest(core,'rto'); created=latest(core,'return_created',('returns','orders','return_delivery','monthly')); typ=latest(core,'return_type',('returns','elites','monthly')); recv=latest(core,'return_received',('elites','monthly')); rd=latest(core,'return_delivered',('return_delivery','elites','monthly')); rstatus=latest(core,'return_status',('returns',)); rawstatus=latest(core,'status',('orders','elites','monthly','ready','returns'))
   for p in g:
    if p['source']=='pod':
     if p.get('pod_type')=='pickup':pickup=pickup or p.get('date','')
@@ -201,6 +219,22 @@ def reconcile(rows,asof,compact_details=False):
   payment_conflict=any(sum(t['amount'] for t in software_debits if t.get('utr')==u)!=sum(t['amount'] for t in allocation_debits if t.get('utr')==u) for u in overlap)
   for t in allocation_debits:
    if t.get('utr','') not in software_utrs:negative.setdefault((t.get('utr',''),t.get('date',''),t['amount']),t)
+  # Native Myntra debit rows are signed; preserve them even when software has no debit.
+  # For a shared UTR, do not double-count; existing software/allocation history remains primary.
+  from app.payment_match import precise, rupees
+  from decimal import Decimal
+  native_debits=defaultdict(list)
+  for p in portal_by_order[key].values():
+   n=precise(p.get('precise_amount'))
+   if n is not None:native_debits[normalize_utr(p.get('utr'))].append((n,p))
+  for u,items in native_debits.items():
+   if not u:continue
+   cents=int(Decimal(str(rupees(sum((a for a,p in items),Decimal(0)))))*100)
+   existing=[t for t in negative.values() if normalize_utr(t.get('utr'))==u]
+   if cents>=0:continue
+   if not existing:
+    day=max(p.get('date','') for a,p in items);negative[(u,day,cents)]={'utr':u,'date':day,'amount':cents,'source':'Myntra payment CSV'}
+   elif abs(sum(t['amount'] for t in existing)-cents)>1:payment_conflict=True
   debits=list(negative.values()); debit_utrs=sorted({t['utr'] for t in debits if t.get('utr')})
   debit_amount=sum(t['amount'] for t in debits)/100 if debits else None
   action=''
@@ -219,16 +253,28 @@ def reconcile(rows,asof,compact_details=False):
    if p.get('utr') and p.get('amount') is not None:alloc_sums[p['utr']]+=p['amount']
   payment='No transaction evidence' if not ut else 'UTR in settlement' if portal else 'Software UTR only'
   if bank:payment='Bank UTR matched; allocation pending'
-  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'pickup_pod_date':pickup_pod_date,'return_pod_date':return_pod_date,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':claim_awbs['forward_awb'],'return_awb':claim_awbs['return_awb'],'return_id':', '.join(sorted(return_ids)),'order_line_id':', '.join(sorted({p['ids']['line'] for p in core if p['ids'].get('line')})),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'pickup_pod_date':pickup_pod_date,'return_pod_date':return_pod_date,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
+  row.update(compare(core,list(portal_by_order[key].values()),status,coverage_months=coverage_months,identity_conflict=any(len({p['ids'][role] for p in core if p['ids'].get(role)})>1 for role in ('line','release'))))
+  if claim is not None:claim.update(return_id=row['return_id'],payment_status=row['payment_status'])
   row.update(debit_fields,claim_category=category,claim_status=claim['status'] if claim else '',claim_deadline=claim['deadline'] if claim else '',claim_days_left=claim['days_left'] if claim else None,courier_return_date=rd,return_receipt_flag=receipt_flag)
   row.update(rto_created=rto,forward_inscan=latest(core,'forward_inscan'),forward_hub=latest(core,'forward_hub'),return_hub=latest(core,'return_hub'),journey_review='Multiple shipment or return identities; estimates withheld' if review_identity else '')
   if debits:
    clock,days,left,opens,deadline=(claim['status'],claim['age'],claim['days_left'],claim['opens'],claim['deadline']) if claim else ('',None,None,'','')
-   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':claim['opens_in'] if claim else None,'return_received':recv,'return_pod_date':return_pod_date,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
+   deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_id':row['return_id'],'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':claim['opens_in'] if claim else None,'return_received':recv,'return_pod_date':return_pod_date,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})
   order_rows.append(row); provisional.append((row,al)); details[ref]={'order':row,'event_ids':[p['_id'] for p in g]} if compact_details else {'order':row,'events':[event_view(p) for p in g]}
   if odate:
    c=cohort[odate];c['orders']+=1;c[status]+=1;c['returned']+=bool(recv);c['pending_returns']+=bool(isreturn and not recv);c['deducted_orders']+=bool(debits);c['deduction_paise']+=sum(t['amount'] for t in debits)
   if city:cities[city]+=1
+ # Compare monthly Elites transfer report separately from actual bank evidence.
+ from app.payment_match import precise, rupees
+ from decimal import Decimal
+ settlement_by_utr={normalize_utr(r['utr']):r for r in settlements}
+ for u in sorted(set(all_portal)|set(elites_transfers)):
+  ps=list(all_portal[u].values()); es=elites_transfers[u]; vals=[precise(p.get('precise_amount')) for p in ps]; ev={p['amount'] for p in es if p.get('amount') is not None}; pv=sum(vals,Decimal(0)) if ps and all(v is not None for v in vals) else None; ea=Decimal(next(iter(ev)))/100 if len(ev)==1 else None
+  r=settlement_by_utr.get(u)
+  if r is None:
+   r={'utr':u,'date':max((p.get('date','') for p in ps+es),default=''),'portal_amount':None,'bank_amount':None,'difference':None,'status':'Bank evidence missing','lines':0};settlements.append(r)
+  r.update(myntra_item_amount=rupees(pv),elites_transfer_amount=rupees(ea),transfer_difference=rupees(pv-ea) if pv is not None and ea is not None else None,transfer_status='Transfer report conflict' if len(ev)>1 else 'UTR total matched' if pv is not None and ea is not None and abs(Decimal(str(rupees(pv)))-ea)<=Decimal('.01') else 'Transfer amount differs' if pv is not None and ea is not None else 'Myntra detail missing' if pv is None else 'Elites transfer missing')
  # Explicit allocation must balance to bank-verified settlement total; no false paid label from UTR alone.
  verified_totals={s['utr']:round(s['portal_amount']*100) for s in settlements if s['status']=='Bank matched'}
  for row,al in provisional:
@@ -239,6 +285,8 @@ def reconcile(rows,asof,compact_details=False):
  by_key={r['key']:r for r in order_rows}
  for r in pod:
   if r['status']=='Receipt verification pending' and by_key.get(r['key'],{}).get('return_received'):r['status']='Order receipt recorded - verify parcel'
+  r.update({k:by_key.get(r['key'],{}).get(k,'') for k in ('forward_awb','return_awb','return_id')})
+  if not r['key']:r['forward_awb' if r['type']=='pickup' else 'return_awb']=r['awb']
   r['receipt_date']=by_key.get(r['key'],{}).get('return_received','') if r['type']=='return' else ''
  # Multiple sources for the same physical event remain in evidence history, not duplicate display rows.
  merged_pod={}
@@ -248,7 +296,17 @@ def reconcile(rows,asof,compact_details=False):
   if not old or r['status']=='AWB matched':merged_pod[pk]=r
  pod=list(merged_pod.values())
  pod.sort(key=lambda r:(r['date'],r['type'],r['awb']),reverse=True)
- return {'orders':order_rows,'deductions':deduction_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**{k:v for k,v in c.items() if k!='deduction_paise'},'deduction_amount':c['deduction_paise']/100} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
+ payment_orders=[{k:v for k,v in r.items() if k in ('key','order','order_date','order_line_id','sku','quantity','alias','forward_awb','return_awb','return_id','payment_status','myntra_utr','elites_utr','matched_utr','myntra_amount','elites_amount','matched_credit_amount','matched_debit_amount','matched_net_amount','payment_difference','payment_match_count','payment_date','payment_note')} | {'status':r['payment_status'],'order_status':r['status']} for r in order_rows]
+ payment_transactions=[]
+ for r in order_rows:
+  for e in r['payment_entries']:
+   payment_transactions.append(dict(e,**{k:r.get(k,'') for k in ('key','order','order_line_id','order_date','forward_awb','return_awb','return_id','sku','quantity')},date=e['myntra_date'] or e['elites_date']))
+ for (release,line,seller),ps in unmatched_portal.items():
+  x=compare([],list(ps.values()),'',identity_conflict=True,coverage_months=coverage_months);entries=x.pop('payment_entries',[]);payment_orders.append(dict(x,key='',order=release or line or seller or 'Unknown order',order_line_id=line,status='Unlinked Myntra payment',order_date='',forward_awb='',return_awb='',return_id=', '.join(sorted({p.get('return_id','') for p in ps.values()}-{''}))))
+  for e in entries:payment_transactions.append(dict(e,key='',order=release or line or seller or 'Unknown order',order_line_id=line,order_date='',forward_awb='',return_awb='',return_id=payment_orders[-1]['return_id'],date=e['myntra_date'] or e['elites_date'],status='Unlinked Myntra payment'))
+ # One payment row per tracked release; unmatched source payments are kept visible separately.
+ payment_transactions.sort(key=lambda r:(r['date'],r['order']),reverse=True)
+ return {'payment_months':coverage_months,'payment_transactions':payment_transactions,'payment_orders':payment_orders,'orders':order_rows,'deductions':deduction_rows,'claims':claim_rows,'settlements':settlements,'pod':pod,'exceptions':exceptions,'daily':[{'date':d,**{k:v for k,v in c.items() if k!='deduction_paise'},'deduction_amount':c['deduction_paise']/100} for d,c in sorted(cohort.items(),reverse=True)],'cities':[{'city':c,'orders':n} for c,n in cities.most_common()],'details':details,'statewise':[{k:p.get(k,'') for k in ('state','total_orders','total_returns','_import')} for p in statewise]}
 def event_view(p):
  return {'source':p['source'],'file_id':p.get('_import'),'row':p.get('_row'),'fields':{k:v for k,v in p.items() if not k.startswith('_') and v not in ('',None,[],{})}}
 def order_detail(scope,key,s=None):
@@ -276,7 +334,7 @@ def cached(scope,revision,asof):
   rows=[]
   for r in c.execution_options(yield_per=1000).execute(select(evidence).where(evidence.c.scope==scope).order_by(evidence.c.id)):
    p=json.loads(r.payload,object_hook=shared);p.update(_id=r.id,_import=r.import_id,_row=r.row_no);rows.append(p)
- return reconcile(rows,date.fromisoformat(asof),compact_details=True)
+ s=reconcile(rows,date.fromisoformat(asof),compact_details=True);s['_revision_token']=(scope,revision,asof);return s
 _snapshot_lock=RLock()
 _cached_key=None
 def snapshot(scope):

@@ -23,7 +23,7 @@ def dt(x):
  s=val(x)
  if not s:return ''
  try:
-  if re.match(r'^\d{4}-\d{2}-\d{2}',s):return date.fromisoformat(s[:10]).isoformat()
+  if re.match(r'^\d{4}[-/]\d{2}[-/]\d{2}',s):return date.fromisoformat(s[:10].replace('/','-')).isoformat()
   return parser.parse(s,dayfirst=True).date().isoformat()
  except (ValueError,OverflowError):return ''
 def money(x):
@@ -67,7 +67,7 @@ def normalize_tracking_pod(name,r,info):
 
 def classify(h):
  h=set(h)
- for kind, required in [('returns',{'return_id','return_created_date','forward_tracking_number'}),('spf',{'issue_category','utr','final_spf_calculations'}),('settlements',{'settlement_amount','settlement_type','utr'}),('tax_sales',{'sale_order_code','tracking_no','seller_order_id'}),('orders',{'order_line_id','order_release_id','order_tracking_number'}),('ready',{'order_item_id','awb_number','order_release_id'}),('elites',{'sub_order_number','sent_awb','return_is_received'}),('monthly',{'sub_order_no','fwd_awb','transaction_id'}),('statewise',{'state','total_orders','total_returns'}),('bank',{'utr','credit_amount','credit_date'}),('pod',{'awb','pod_type','pod_date'}),('cancellation',{'order_id','cancelled_date'}),('allocation',{'order_id','utr','net_amount'})]:
+ for kind, required in [('portal_payment',{'neft_ref','settled_amount','order_release_id'}),('return_delivery',{'deliver_to_seller_date','return_id','order_id','return_tracking_number'}),('elites_settlement',{'settlement_number','actual_transfer_amount','payment_date'}),('returns',{'return_id','return_created_date','forward_tracking_number'}),('spf',{'issue_category','utr','final_spf_calculations'}),('settlements',{'settlement_amount','settlement_type','utr'}),('tax_sales',{'sale_order_code','tracking_no','seller_order_id'}),('orders',{'order_line_id','order_release_id','order_tracking_number'}),('ready',{'order_item_id','awb_number','order_release_id'}),('elites',{'sub_order_number','sent_awb','return_is_received'}),('monthly',{'sub_order_no','fwd_awb','transaction_id'}),('statewise',{'state','total_orders','total_returns'}),('bank',{'utr','credit_amount','credit_date'}),('pod',{'awb','pod_type','pod_date'}),('cancellation',{'order_id','cancelled_date'}),('allocation',{'order_id','utr','net_amount'})]:
   if required<=h:return kind
  return 'other'
 
@@ -77,7 +77,15 @@ def normalize(kind,r):
  def d(*ks):return dt(g(*ks))
  p={'platform':'flipkart' if 'flipkart' in g('platform','marketplace').lower() else ('myntra' if kind not in ('bank','pod','allocation','cancellation','statewise') or 'myntra' in g('platform','marketplace').lower() else g('platform','marketplace').lower() or 'myntra'),'source':kind,'ids':{},'order_date':'','brand':g('brand'),'alias':g('alias_name','company_name'),'sku':g('seller_sku_code','sku','master_sku','sku_code'),'city':g('city'),'state':g('state','customer_state'),'status':g('order_status','item_status','status'),'quantity':g('quantity','item_qty','qt'),'amount':money(g('final_amount','selling_price','invoice_amount','total_amount'))}
  def ids(**kw):p['ids']={k:v for k,v in kw.items() if v}
- if kind=='orders':
+ if kind=='portal_payment':
+  ids(release=i('order_release_id'),line=i('order_line_id'),seller=i('seller_order_id'))
+  p.update(utr=i('neft_ref'),amount=money(g('settled_amount')),precise_amount=g('settled_amount'),date=d('payment_date'),return_id=i('return_id'),payment_type=g('order_type'),row_fingerprint=hashlib.sha256(json.dumps({k:val(v) for k,v in r.items()},sort_keys=True).encode()).hexdigest())
+ elif kind=='elites_settlement':
+  p.update(utr=i('settlement_number'),amount=money(g('actual_transfer_amount')),date=d('payment_date'),ref=i('settlement_number'),category='Elites monthly transfer (not bank statement)')
+ elif kind=='return_delivery':
+  ids(release=i('order_id'),line=i('order_line_id'),seller=i('seller_order_id'),fwd=i('forward_tracking_number_1','forward_tracking_number_2'),reverse=i('return_tracking_number'))
+  p.update(order_date=d('order_created_date'),delivered=d('customer_delivered_date'),return_created=d('return_created_date'),rto=d('rto_cancel_date') if 'rto' in g('type').lower() else '',return_id=i('return_id'),return_type=g('type'),return_status=g('status'),return_delivered=d('deliver_to_seller_date'),return_reason=g('return_reason'),gatepass=g('gatepass_status'))
+ elif kind=='orders':
   ids(line=i('order_line_id'),release=i('order_release_id'),seller=i('seller_order_id'),order=i('store_order_id'),order_fk=i('order_id_fk'),fwd=i('order_tracking_number'))
   p.update(order_date=d('created_on'),pickup=d('fmpu_date','shipped_on'),delivered=d('delivered_on'),cancel=d('cancelled_on'),return_created=d('return_creation_date'),rto=d('rto_creation_date'),lost=d('lost_date'))
  elif kind=='returns':
@@ -116,8 +124,8 @@ def ingest_one(scope,name,b):
  digest=hashlib.sha256(b).hexdigest()
  with engine.begin() as c:
   old=c.execute(select(imports.c.id,imports.c.kind,imports.c.name).where(imports.c.scope==scope,imports.c.digest==digest).with_for_update()).first()
-  # Repair only previously unparsed tracking-list imports. Do not alter other evidence.
-  repair=bool(old and old.kind=='other' and tracking_pod_name(name) and not c.execute(select(evidence.c.id).where(evidence.c.import_id==old.id,evidence.c.scope==scope).limit(1)).first())
+  # Repair only previously unparsed files when a supported new mapping is found; do not alter mapped evidence.
+  repair=bool(old and old.kind=='other' and not c.execute(select(evidence.c.id).where(evidence.c.import_id==old.id,evidence.c.scope==scope).limit(1)).first())
   if old and not repair:return {'file':name,'status':'duplicate','rows':0}
   parsed=[]; kinds=set(); n=0
   if name.lower().endswith(('.csv','.xlsx')):
@@ -131,7 +139,7 @@ def ingest_one(scope,name,b):
   elif name.lower().endswith(('.pdf','.eml','.png','.jpg','.jpeg')):kinds.add('evidence_attachment')
   else:raise ValueError('Only CSV, XLSX, PDF, EML and image POD supported')
   label=', '.join(sorted(kinds)) or 'other'
-  if repair and (not parsed or label!='pod' or not all(p.get('tracking_only') for _,_,p in parsed)):
+  if repair and (not parsed or not all(k in ('portal_payment','return_delivery','elites_settlement') or (k=='pod' and p.get('tracking_only')) for k,_,p in parsed)):
    return {'file':name,'status':'duplicate','rows':0}
   if repair:
    pk=old.id; c.execute(update(imports).where(imports.c.id==pk).values(kind=label,rows=n))
@@ -144,7 +152,7 @@ def ingest(scope,name,b):
  if len(b)>MAX_FILE:raise ValueError('ZIP exceeds 45 MiB')
  with zipfile.ZipFile(io.BytesIO(b)) as z:
   files=[i for i in z.infolist() if not i.is_dir()]
-  if len(files)>100 or sum(i.file_size for i in files)>MAX_EXPAND:raise ValueError('ZIP exceeds expanded limits')
+  if len(files)>200 or sum(i.file_size for i in files)>MAX_EXPAND:raise ValueError('ZIP exceeds expanded limits')
   results=[]
   for f in files:
    n=PurePosixPath(f.filename).name
