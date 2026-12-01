@@ -7,6 +7,7 @@ from sqlalchemy import select,func
 from app.db import engine,imports,evidence,claims
 from app.payment_match import compare, normalize_utr
 from app.pipeline import enrich_order, scope_settlements
+from app.marketplace import select_evidence
 from app.spf_policy import clock as claim_clock, policy_fields, START, END
 from zoneinfo import ZoneInfo
 from datetime import datetime
@@ -323,7 +324,7 @@ def order_detail(scope,key,s=None):
     p=json.loads(r.payload);p.update(_id=r.id,_import=r.import_id,_row=r.row_no);found[r.id]=event_view(p)
  return {'order':d['order'],'events':[found[i] for i in ids if i in found]}
 @lru_cache(maxsize=1)
-def cached(scope,revision,asof):
+def cached(scope,revision,asof,marketplace="all"):
  pool={}
  def shared(obj):
   result={}
@@ -337,15 +338,18 @@ def cached(scope,revision,asof):
   rows=[]
   for r in c.execution_options(yield_per=1000).execute(select(evidence).where(evidence.c.scope==scope).order_by(evidence.c.id)):
    p=json.loads(r.payload,object_hook=shared);p.update(_id=r.id,_import=r.import_id,_row=r.row_no);rows.append(p)
- s=reconcile(rows,date.fromisoformat(asof),compact_details=True);s['settlements']=scope_settlements(s['settlements'],scope);s['_revision_token']=(scope,revision,asof);return s
+ rows=select_evidence(rows,marketplace)
+ file_ids={p['_import'] for p in rows}
+ costs=[dict(sku=p.get('sku',''),calculated_self_cost=(p['calculated_self_cost']/100 if p.get('calculated_self_cost') is not None else None),user_defined_self_cost=(p['user_defined_self_cost']/100 if p.get('user_defined_self_cost') is not None else None),file_id=p['_import'],row=p['_row'],platform=p.get('platform')) for p in rows if p['source']=='sku_cost']
+ s=reconcile(rows,date.fromisoformat(asof),compact_details=True);s['sku_costs']=costs;s['source_file_ids']=file_ids;s['settlements']=scope_settlements(s['settlements'],scope);s['_revision_token']=(scope,revision,asof,marketplace);return s
 _snapshot_lock=RLock()
 _cached_key=None
-def snapshot(scope):
+def snapshot(scope,marketplace="all"):
  global _cached_key
  with _snapshot_lock:
   with engine.connect() as c:
    revision=(c.execute(select(func.max(imports.c.id)).where(imports.c.scope==scope)).scalar() or 0,c.execute(select(func.max(evidence.c.id)).where(evidence.c.scope==scope)).scalar() or 0)
-  key=(scope,revision,today().isoformat())
+  key=(scope,revision,today().isoformat(),marketplace)
   if key!=_cached_key:
    cached.cache_clear()
    _cached_key=key

@@ -15,7 +15,10 @@ from app.db import engine,init,imports,claims,now,batch_attempts
 from app.importer import ingest,MAX_FILE
 from app.journey import journey,journey_row,benchmarks,alerts,match_counts
 from app.pipeline import monthly_totals,payment_benchmarks,payment_estimate
-from app.reconcile import snapshot,today,START,END,order_detail
+from app.reconcile import snapshot as base_snapshot,today,START,END,order_detail
+from contextvars import ContextVar
+market_filter=ContextVar("market_filter", default="all")
+def snapshot(scope):return base_snapshot(scope,market_filter.get())
 from starlette.concurrency import run_in_threadpool
 app=FastAPI(title='ReturnLedger',docs_url=None,redoc_url=None,openapi_url=None)
 security=HTTPBasic(auto_error=False)
@@ -32,7 +35,12 @@ def auth(c:HTTPBasicCredentials=Depends(security)):
 @app.middleware('http')
 async def guard(req:Request,call_next):
  if req.method in ('POST','PUT','PATCH','DELETE') and req.headers.get('x-returnledger')!='1':return JSONResponse({'detail':'Required same-origin request header'},403)
- r=await call_next(req);r.headers['X-Content-Type-Options']='nosniff';r.headers['X-Frame-Options']='DENY';r.headers['Referrer-Policy']='no-referrer';r.headers['Cache-Control']='no-store';r.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+ market=req.query_params.get('marketplace','all')
+ if market not in ('all','myntra','flipkart'):return JSONResponse({'detail':'Unsupported marketplace filter'},400)
+ token=market_filter.set(market if req.method=='GET' else 'all')
+ try:r=await call_next(req)
+ finally:market_filter.reset(token)
+ r.headers['X-Content-Type-Options']='nosniff';r.headers['X-Frame-Options']='DENY';r.headers['Referrer-Policy']='no-referrer';r.headers['Cache-Control']='no-store';r.headers['Content-Security-Policy']="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
  return r
 @app.get('/health')
 def health():
@@ -50,7 +58,7 @@ def claim_list(scope,s):
   result.append(dict(r,workflow=state.get('status','Open'),ticket=state.get('ticket',''),note=state.get('note',''),policy_review=r.get('policy_review','')+('; Existing ticket: follow up, do not file again' if state.get('ticket') else '')))
  # Preserve saved cases when later receipt removes them from active candidates.
  for key,state in states.items():
-  if key in active:continue
+  if key in active or (market_filter.get()!='all' and key not in s['details']):continue
   o=s['details'].get(key,{}).get('order',{}); recv=o.get('return_received','')
   result.append(dict(case_key=key,order=o.get('order',key),order_date=o.get('order_date',''),forward_awb=o.get('forward_awb',''),return_awb=o.get('return_awb',''),return_id=o.get('return_id',''),type=o.get('return_type',''),return_created=o.get('return_created',''),return_received=recv,return_age=o.get('return_age'),anchor=o.get('claim_anchor',''),opens='',opens_in=None,deadline='',days_left=None,status='Return received / history' if recv else 'Historical claim',reason='Previously saved claim; no active candidate',deduction_amount=o.get('deduction_amount'),deduction_utr=o.get('deduction_utr',''),workflow=state.get('status','Open'),ticket=state.get('ticket',''),note=state.get('note',''),policy_category='Historical claim',policy_review='Do not file again. Check compensation clawback if parcel arrived after payment.',policy_version='5.1',spf_evidence=0,eligibility='Review required'))
  for r in result:
@@ -83,11 +91,14 @@ def daily_batches(scope):
  groups={}
  def group(day):return groups.setdefault(day,{'date':day,'batch_id':'BCH-'+day.replace('-',''),'files':0,'rows':0,'duplicates':0,'failed':0,'status':'Completed'})
  with engine.connect() as c:
-  for r in c.execute(select(imports.c.created,imports.c.rows).where(imports.c.scope==scope)):
+  ids=snapshot(scope)['source_file_ids'] if market_filter.get()!='all' else None
+  for r in c.execute(select(imports.c.id,imports.c.created,imports.c.rows).where(imports.c.scope==scope)):
+   if ids is not None and r.id not in ids:continue
    try:d=datetime.fromisoformat(r.created).astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat()
    except (ValueError,TypeError):continue
    g=group(d);g['files']+=1;g['rows']+=r.rows or 0
   for r in c.execute(select(batch_attempts.c.day,batch_attempts.c.status).where(batch_attempts.c.scope==scope)):
+   if market_filter.get()!='all' and r.day not in groups:continue
    g=group(r.day)
    if r.status=='duplicate':g['duplicates']+=1
    if r.status=='failed':g['failed']+=1;g['status']='Needs review'
@@ -119,7 +130,7 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
 @app.get('/api/summary')
 def summary(scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));c=Counter(r['status'] for r in s['orders']); cl=claim_list(scope,s);cc=Counter(r['status'] for r in cl if r['workflow']=='Open');p=Counter(r['status'] for r in s['settlements']);last=max((r['date'] for r in s['settlements'] if r['portal_amount'] is not None and r['date']),default='');next_est=(date.fromisoformat(last)+timedelta(days=3)).isoformat() if last else ''
- return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6],'payment_counts':Counter(r['status'] for r in s['payment_orders'])}
+ return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6],'payment_counts':Counter(r['status'] for r in s['payment_orders']),'payout_totals':monthly_totals(s['settlements'])}
 @app.get('/api/order/{key}')
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=order_detail(scope,key,s)
@@ -160,7 +171,7 @@ def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  if not r:raise HTTPException(404)
  from urllib.parse import quote
  return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
-VIEWS={'payment_transactions','payment_orders','journey','followups','alerts','batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+VIEWS={'sku_costs','payment_transactions','payment_orders','journey','followups','alerts','batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
 from threading import RLock
 _projection_lock=RLock()
 _projection_snapshot=None
@@ -174,7 +185,7 @@ def journey_projection(s):
   asof=today();stats=benchmarks(s['orders'],asof); paystats=payment_benchmarks(s['orders'],asof); result=[]
   for r in s['orders']:
    r=journey_row(r);j=journey(r,stats,asof);est={e['phase']:e['expected'] for e in j['estimates']}
-   result.append(dict({k:r.get(k,'') for k in ('key','order','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','journey_review','reco_order_status','reco_label','payment_status','payment_date','payment_age_days','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
+   result.append(dict({k:r.get(k,'') for k in ('key','order','platform','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','journey_review','reco_order_status','reco_label','payment_status','payment_date','payment_age_days','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
   _projection_snapshot=token;_projection_journey=result
   return result
 def followup_rows(s):
@@ -194,7 +205,8 @@ def get_rows(view,scope):
  scope_ok(scope)
  if view=='batches':return daily_batches(scope)
  if view=='imports':
-  with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc()))]
+  ids=snapshot(scope)['source_file_ids'] if market_filter.get()!='all' else None
+  with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc())) if ids is None or r.id in ids]
  s=snapshot(scope)
  if view=='alerts':return alerts(claim_list(scope,s),today())
  if view=='journey':return journey_projection(s)
@@ -245,7 +257,7 @@ def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',m
  if view not in VIEWS|{'all'}:raise HTTPException(404)
  w=Workbook(write_only=True)
  for name in (sorted(VIEWS) if view=='all' else [view]):
-  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name in ('payment_transactions','settlements') else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r if k not in ('payment_entries','myntra_periods','elites_periods'))) or ['No records']
+  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name in ('payment_transactions','settlements') else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r if k not in ('payment_entries','myntra_periods','elites_periods') and (name!='settlements' or k not in ('bank_amount','portal_amount','difference','status','lines')))) or ['No records']
   from openpyxl.utils import get_column_letter
   ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=f'A1:{get_column_letter(len(headers))}{len(rows)+1}'
   for i,h in enumerate(headers,1):ws.column_dimensions[get_column_letter(i)].width=min(46,max(14,len(h)+3))

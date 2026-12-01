@@ -65,5 +65,6 @@ def monthly_totals(settlements):
 WORKSPACE_PAYOUT_ALIAS = {'seller-27670': 'MY_Twinslady'}
 def scope_settlements(rows, scope):
     alias=WORKSPACE_PAYOUT_ALIAS.get(scope)
+    if scope.startswith('archive-seller-27670-'):alias=WORKSPACE_PAYOUT_ALIAS['seller-27670']
     if not alias:return rows
     return [r for r in rows if (r.get('elites_alias') or '').strip().casefold()==alias.casefold()]
