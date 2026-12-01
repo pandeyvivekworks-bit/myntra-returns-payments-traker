@@ -81,7 +81,7 @@ def normalize(kind,r):
   ids(release=i('order_release_id'),line=i('order_line_id'),seller=i('seller_order_id'))
   p.update(utr=i('neft_ref'),amount=money(g('settled_amount')),precise_amount=g('settled_amount'),date=d('payment_date'),return_id=i('return_id'),payment_type=g('order_type'),row_fingerprint=hashlib.sha256(json.dumps({k:val(v) for k,v in r.items()},sort_keys=True).encode()).hexdigest())
  elif kind=='elites_settlement':
-  p.update(utr=i('settlement_number'),amount=money(g('actual_transfer_amount')),date=d('payment_date'),ref=i('settlement_number'),category='Elites monthly transfer (not bank statement)')
+  p.update(alias=g('alias'),utr=i('settlement_number') if i('settlement_number')!='-' else '',amount=money(g('actual_transfer_amount')),date=d('payment_date'),ref=i('settlement_number'),category='Elites monthly transfer (not bank statement)')
  elif kind=='return_delivery':
   ids(release=i('order_id'),line=i('order_line_id'),seller=i('seller_order_id'),fwd=i('forward_tracking_number_1','forward_tracking_number_2'),reverse=i('return_tracking_number'))
   p.update(order_date=d('order_created_date'),delivered=d('customer_delivered_date'),return_created=d('return_created_date'),rto=d('rto_cancel_date') if 'rto' in g('type').lower() else '',return_id=i('return_id'),return_type=g('type'),return_status=g('status'),return_delivered=d('deliver_to_seller_date'),return_reason=g('return_reason'),gatepass=g('gatepass_status'))
@@ -96,7 +96,7 @@ def normalize(kind,r):
   p.update(order_date=d('order_date'),status='Ready to ship')
  elif kind in ('elites','monthly'):
   ids(seller=i('reference_code','order_no'),line=i('sub_order_number','sub_order_no'),release=i('order_release_id'),fwd=i('sent_awb','fwd_awb'),reverse=i('return_awb'))
-  p.update(order_date=d('order_date'),pickup=d('pickup_scan_datetime','pick_up_date'),delivered=d('forward_delivery_date','fwd_delivery_date'),cancel=d('cancellation_date','cancel_date') if (kind=='monthly' or g('is_cancelled').lower()=='yes') else '',return_created=d('return_date'),return_type=g('return_type'),return_received=d('return_received_date','received_date') if kind=='monthly' or g('return_is_received').lower()=='yes' else '',return_received_flag=g('return_is_received'),return_delivered=d('return_delivered_date','rtn_delivered_date'),return_reason=g('return_reason'),return_condition=g('return_condition','rtn_condition'),payment_status=g('payment_status'),transactions=[])
+  p.update(reco_order_status=g('reco_order_status'),order_date=d('order_date'),pickup=d('pickup_scan_datetime','pick_up_date'),delivered=d('forward_delivery_date','fwd_delivery_date'),cancel=d('cancellation_date','cancel_date') if (kind=='monthly' or g('is_cancelled').lower()=='yes') else '',return_created=d('return_date'),return_type=g('return_type'),return_received=d('return_received_date','received_date') if kind=='monthly' or g('return_is_received').lower()=='yes' else '',return_received_flag=g('return_is_received'),return_delivered=d('return_delivered_date','rtn_delivered_date'),return_reason=g('return_reason'),return_condition=g('return_condition','rtn_condition'),payment_status=g('payment_status'),transactions=[])
   for j in range(1,6) if kind=='elites' else [0]:
    pre=f'payment_{j}_' if j else ''; txn=i(pre+'transaction_id'); amt=money(g(pre+'final_settlement' if j else 'final_sett_amt')); day=d(pre+'date' if j else 'payment_date')
    if amt is not None and (txn or amt<0):p['transactions'].append({'utr':txn,'amount':amt,'date':day,'status':g(pre+'status','payment_status'),'slot':j})

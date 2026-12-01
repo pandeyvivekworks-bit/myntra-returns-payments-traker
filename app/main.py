@@ -14,6 +14,7 @@ from openpyxl.styles import Font, PatternFill, Alignment
 from app.db import engine,init,imports,claims,now,batch_attempts
 from app.importer import ingest,MAX_FILE
 from app.journey import journey,journey_row,benchmarks,alerts,match_counts
+from app.pipeline import monthly_totals,payment_benchmarks,payment_estimate
 from app.reconcile import snapshot,today,START,END,order_detail
 from starlette.concurrency import run_in_threadpool
 app=FastAPI(title='ReturnLedger',docs_url=None,redoc_url=None,openapi_url=None)
@@ -106,7 +107,10 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
   return {'counts':counts,'courier_review':sum(r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','') for r in rows),'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
  if view in ('payment_orders','payment_transactions'):
   rows=s[view];return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'payment_months':s['payment_months'],'deductions':0}
+ if view=='settlements':return {'total':len(s['settlements']),'counts':Counter(r.get('transfer_status') or r['status'] for r in s['settlements']),'monthly_totals':monthly_totals(s['settlements']),'deductions':0}
  if view=='journey':return {'total':len(s['orders']),'counts':Counter(r['status'] for r in s['orders']),'deductions':0}
+ if view=='followups':
+  rows=followup_rows(s);return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'deductions':0}
  if view=='dashboard':
   return {'payouts':s['settlements'][:7]}
  if view not in VIEWS:raise HTTPException(404)
@@ -120,11 +124,11 @@ def summary(scope:str='seller-27670',_=Depends(auth)):
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=order_detail(scope,key,s)
  if not d:raise HTTPException(404,'Order not found')
- d=dict(d); d['journey']=journey(d['order'],benchmarks(s['orders'],today()),today())
+ d=dict(d); d['journey']=journey(d['order'],benchmarks(s['orders'],today()),today());d['payment_estimate']=payment_estimate(d['order'],payment_benchmarks(s['orders'],today()),today())
  return d
 @app.get('/api/notifications')
 def notifications(scope:str='seller-27670',_=Depends(auth)):
- s=snapshot(scope_ok(scope)); a=alerts(claim_list(scope,s),today()); return {'total':len(a),'actionable':sum(r['status'] not in ('Filing deadline passed','Delivery dispute watch passed') for r in a),'counts':Counter(r['status'] for r in a)}
+ s=snapshot(scope_ok(scope)); a=alerts(claim_list(scope,s),today()); return {'total':len(a),'actionable':sum(r['status'] not in ('Filing deadline passed','Delivery dispute watch passed') for r in a),'counts':Counter(r['status'] for r in a),'followup_count':len(followup_rows(s))}
 @app.get('/api/match-counts')
 def matches(scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));return dict(match_counts(s),payment_matched=sum(r['status']=='Payment matched' for r in s['payment_orders']),payment_review=sum(r['status'] not in ('Payment matched','Debit / zero net matched','Cancelled - payment review') for r in s['payment_orders']))
@@ -156,7 +160,7 @@ def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  if not r:raise HTTPException(404)
  from urllib.parse import quote
  return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
-VIEWS={'payment_transactions','payment_orders','journey','alerts','batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+VIEWS={'payment_transactions','payment_orders','journey','followups','alerts','batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
 from threading import RLock
 _projection_lock=RLock()
 _projection_snapshot=None
@@ -167,12 +171,25 @@ def journey_projection(s):
   # retain only rows, not a second snapshot; revision token supplied by snapshot
   token=s.get('_revision_token')
   if token is not None and token==_projection_snapshot and _projection_journey is not None:return _projection_journey
-  asof=today();stats=benchmarks(s['orders'],asof); result=[]
+  asof=today();stats=benchmarks(s['orders'],asof); paystats=payment_benchmarks(s['orders'],asof); result=[]
   for r in s['orders']:
    r=journey_row(r);j=journey(r,stats,asof);est={e['phase']:e['expected'] for e in j['estimates']}
-   result.append(dict({k:r.get(k,'') for k in ('key','order','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','journey_review')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return','')))
+   result.append(dict({k:r.get(k,'') for k in ('key','order','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','journey_review','reco_order_status','reco_label','payment_status','payment_date','payment_age_days','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
   _projection_snapshot=token;_projection_journey=result
   return result
+def followup_rows(s):
+ # Separate operational reminders from claim eligibility and from late payment proof.
+ result=[]
+ for r in journey_projection(s):
+  base=r.get('next_action','')
+  if r.get('status') in ('In transit','Return pending','RTO pending'):
+   expected=r.get('expected_customer') if r['status']=='In transit' else r.get('expected_return')
+   if expected and expected<today().isoformat():result.append(dict(r,status='Past historical delivery estimate',next_action='Check updated courier / return reports',followup_date=expected))
+  if r.get('payment_status')=='Outside uploaded payment period':result.append(dict(r,status='Later payment report needed',followup_date=r.get('payment_date',''),next_action='Upload corresponding payment month'))
+  elif r.get('payment_estimate_overdue',0)>0:result.append(dict(r,status='Past historical payment estimate',followup_date=r.get('expected_payment',''),next_action='Check latest payout reports; estimate is not a due date'))
+  elif r.get('payment_status') in ('Myntra payment missing','Elites payment missing','Partial payment match','Payment amount mismatch','UTR not matched','Payment review required','No payment evidence') and r.get('status')=='Delivered':result.append(dict(r,status='Payment evidence review',followup_date=r.get('payment_date',''),next_action='Review settlement and UTR; not proof of unpaid order'))
+ return result
+
 def get_rows(view,scope):
  scope_ok(scope)
  if view=='batches':return daily_batches(scope)
@@ -181,6 +198,7 @@ def get_rows(view,scope):
  s=snapshot(scope)
  if view=='alerts':return alerts(claim_list(scope,s),today())
  if view=='journey':return journey_projection(s)
+ if view=='followups':return followup_rows(s)
  if view=='claims':return claim_list(scope,s)
  if view=='monthly':return [r for r in s['orders'] if r['monthly_match']!='No monthly row']
  if view=='returns':return [r for r in s['orders'] if r['return_type'] in ('RTO','Customer return','Lost shipment','Cancelled after pickup')]
@@ -193,12 +211,12 @@ def filtered(rows,q='',day='',status='',month='',month_field='order_date'):
  if day:rows=[r for r in rows if r.get(month_field,r.get('date',''))==day]
  if status=='Courier receipt review':rows=[r for r in rows if r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','')]
  elif status=='Payment not verified':rows=[r for r in rows if r.get('status') in ('Myntra payment missing','Elites payment missing','UTR not matched','Payment amount mismatch','No payment evidence','Payment review required','Partial payment match','Unlinked Myntra payment')]
- elif status:rows=[r for r in rows if (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
+ elif status:rows=[r for r in rows if r.get('transfer_status')==status or r.get('next_action')==status or (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
  return rows
 @app.get('/api/table/{view}')
 def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),month:str='',_=Depends(auth)):
  if view not in VIEWS:raise HTTPException(404)
- rows=filtered(get_rows(view,scope),q,day,status,month,'date' if view=='payment_transactions' else 'order_date');return {'rows':rows[(page-1)*size:page*size],'total':len(rows),'page':page,'size':size}
+ rows=filtered(get_rows(view,scope),q,day,status,month,'date' if view in ('payment_transactions','settlements') else 'order_date');return {'rows':[{k:v for k,v in r.items() if k!='payment_entries'} for r in rows[(page-1)*size:page*size]],'total':len(rows),'page':page,'size':size}
 @app.get('/api/dashboard-page')
 def dashboard_page(scope:str='seller-27670',batch_page:int=Query(1,ge=1),_=Depends(auth)):
  return {'summary':summary(scope,_),'claims':insights('claims',scope,_),'imports':insights('imports',scope,_),'batches':table('batches',scope,'','','',batch_page,5,'',_)}
@@ -227,7 +245,7 @@ def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',m
  if view not in VIEWS|{'all'}:raise HTTPException(404)
  w=Workbook(write_only=True)
  for name in (sorted(VIEWS) if view=='all' else [view]):
-  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name=='payment_transactions' else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r)) or ['No records']
+  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status,month,'date' if name in ('payment_transactions','settlements') else 'order_date');headers=list(dict.fromkeys(k for r in rows for k in r if k not in ('payment_entries','myntra_periods','elites_periods'))) or ['No records']
   from openpyxl.utils import get_column_letter
   ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=f'A1:{get_column_letter(len(headers))}{len(rows)+1}'
   for i,h in enumerate(headers,1):ws.column_dimensions[get_column_letter(i)].width=min(46,max(14,len(h)+3))

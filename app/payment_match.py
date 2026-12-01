@@ -50,10 +50,10 @@ def compare(core, portal, order_status, identity_conflict=False, coverage_months
         equal=diff is not None and abs(Decimal(str(rupees(pa)))-Decimal(str(rupees(ea))))<=Decimal('.01')
         status=('UTR & amount matched' if pa>0 else 'Debit / zero net matched') if equal else 'Amount mismatch' if diff is not None else 'Myntra only' if ps else 'Elites only'
         ed=max((t.get('date','') for t in es),default='')
-        if status=='Elites only' and ed and coverage_months and ed[:7] not in coverage_months:status='Outside uploaded payment period'
+        if status=='Elites only' and ed and ed[:7] not in coverage_months:status='Outside uploaded payment period'
         if equal and pa>0:matched_credit+=pa
         if equal and pa<0:matched_debit+=pa
-        entries.append(dict(utr=u,myntra_amount=rupees(pa),elites_amount=rupees(ea),difference=rupees(diff),status=status,myntra_date=max((p.get('date','') for a,p in ps),default=''),elites_date=max((t.get('date','') for t in es),default=''),portal_lines=len(ps),elites_slots=len(es),elites_source='Elites detail' if u in detailed else 'Monthly fallback' if es else ''))
+        entries.append(dict(utr=u,myntra_amount=rupees(pa),elites_amount=rupees(ea),difference=rupees(diff),status=status,myntra_date=max((p.get('date','') for a,p in ps),default=''),elites_date=max((t.get('date','') for t in es),default=''),portal_lines=len(ps),elites_slots=len(es),myntra_credit=rupees(sum((a for a,p in ps if a>0),Decimal(0))) if ps else None,myntra_debit=rupees(sum((a for a,p in ps if a<0),Decimal(0))) if ps else None,elites_credit=rupees(sum((Decimal(t['amount'])/100 for t in es if t['amount']>0),Decimal(0))) if es else None,elites_debit=rupees(sum((Decimal(t['amount'])/100 for t in es if t['amount']<0),Decimal(0))) if es else None,myntra_parts=[dict(amount=rupees(a),source_precision=str(a),date=p.get('date',''),type=p.get('payment_type','')) for a,p in ps],elites_parts=[dict(amount=rupees(Decimal(t['amount'])/100),date=t.get('date',''),slot=t.get('slot'),status=t.get('status','')) for t in es],elites_source='Elites detail' if u in detailed else 'Monthly fallback' if es else ''))
     matches=sum(e['status'] in ('UTR & amount matched','Debit / zero net matched') for e in entries)
     all_match=bool(entries) and matches==len(entries) and not (missing or bad or identity_conflict or monthly_unallocated)
     net=matched_credit+matched_debit
