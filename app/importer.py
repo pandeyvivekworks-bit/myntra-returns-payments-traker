@@ -104,6 +104,8 @@ def normalize(kind,r):
  elif kind=='cancellation':ids(release=i('order_id'),line=i('order_line_id'),fwd=i('forward_awb'));p.update(cancel=d('cancelled_date'),order_date=d('order_date'),status='Cancelled')
  elif kind=='allocation':ids(release=i('order_id'),line=i('order_line_id'),fwd=i('forward_awb'));p.update(utr=i('utr'),amount=money(g('net_amount')),date=d('payment_date'),ref=g('allocation_id'))
  elif kind=='statewise':p.update(state=g('state'),total_orders=g('total_orders'),total_returns=g('total_returns'))
+ for key,value in [('model',g('model')),('forward_vms',g('forward_vms_status')),('return_vms',g('return_vms_status'))]:
+  if value and kind in ('orders','returns','elites','monthly'):p[key]=value
  return p
 
 def ingest_one(scope,name,b):

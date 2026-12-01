@@ -9,10 +9,11 @@ from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, JSO
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import select, update, insert
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill, Alignment
 from app.db import engine,init,imports,claims,now,batch_attempts
 from app.importer import ingest,MAX_FILE
-from app.reconcile import snapshot,today,START,END
+from app.reconcile import snapshot,today,START,END,order_detail
 from starlette.concurrency import run_in_threadpool
 app=FastAPI(title='ReturnLedger',docs_url=None,redoc_url=None,openapi_url=None)
 security=HTTPBasic(auto_error=False)
@@ -41,7 +42,16 @@ def scope_ok(s):
 def claim_states(scope):
  with engine.connect() as c:return {r.case_key:dict(r._mapping) for r in c.execute(select(claims).where(claims.c.scope==scope))}
 def claim_list(scope,s):
- states=claim_states(scope);return [dict(r,workflow=states.get(r['case_key'],{}).get('status','Open'),ticket=states.get(r['case_key'],{}).get('ticket',''),note=states.get(r['case_key'],{}).get('note','')) for r in s['claims']]
+ states=claim_states(scope); result=[]; active=set()
+ for r in s['claims']:
+  key=r['case_key'];active.add(key);state=states.get(key,{})
+  result.append(dict(r,workflow=state.get('status','Open'),ticket=state.get('ticket',''),note=state.get('note',''),policy_review=r.get('policy_review','')+('; Existing ticket: follow up, do not file again' if state.get('ticket') else '')))
+ # Preserve saved cases when later receipt removes them from active candidates.
+ for key,state in states.items():
+  if key in active:continue
+  o=s['details'].get(key,{}).get('order',{}); recv=o.get('return_received','')
+  result.append(dict(case_key=key,order=o.get('order',key),order_date=o.get('order_date',''),forward_awb=o.get('forward_awb',''),return_awb=o.get('return_awb',''),type=o.get('return_type',''),return_created=o.get('return_created',''),return_received=recv,return_age=o.get('return_age'),anchor=o.get('claim_anchor',''),opens='',opens_in=None,deadline='',days_left=None,status='Return received / history' if recv else 'Historical claim',reason='Previously saved claim; no active candidate',deduction_amount=o.get('deduction_amount'),deduction_utr=o.get('deduction_utr',''),workflow=state.get('status','Open'),ticket=state.get('ticket',''),note=state.get('note',''),policy_category='Historical claim',policy_review='Do not file again. Check compensation clawback if parcel arrived after payment.',policy_version='5.1',spf_evidence=0,eligibility='Review required'))
+ return result
 @app.get('/',response_class=HTMLResponse)
 def home(_=Depends(auth)):return HTMLResponse((Path(__file__).parent/'index.html').read_text(encoding='utf-8'))
 @app.get('/api/scopes')
@@ -80,13 +90,16 @@ def daily_batches(scope):
 
 @app.get('/api/insights/{view}')
 def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
- scope_ok(scope);s=snapshot(scope)
+ scope_ok(scope)
+ if view in ('imports','batches'):
+  if view=='imports':
+   b=daily_batches(scope);s=snapshot(scope);return {'batches':len(b),'files':sum(r['files'] for r in b),'duplicates':sum(r['duplicates'] for r in b),'failed':sum(r['failed'] for r in b),'today':next((r for r in b if r['date']==today().isoformat()),{}),'exceptions':len(s['exceptions']),'exception_counts':Counter(r['reason'] for r in s['exceptions'])}
+  rows=daily_batches(scope);return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'deductions':0}
+ s=snapshot(scope)
  if view=='claims':
   rows=claim_list(scope,s);counts=Counter(r['status'] if r['workflow']=='Open' else r['workflow'] for r in rows)
   ages=[r['return_age'] for r in rows if r.get('return_age') is not None];left=[r['days_left'] for r in rows if r.get('days_left') is not None]
-  return {'counts':counts,'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
- if view=='imports':
-  b=daily_batches(scope);return {'batches':len(b),'files':sum(r['files'] for r in b),'duplicates':sum(r['duplicates'] for r in b),'failed':sum(r['failed'] for r in b),'today':next((r for r in b if r['date']==today().isoformat()),{}),'exceptions':len(s['exceptions']),'exception_counts':Counter(r['reason'] for r in s['exceptions'])}
+  return {'counts':counts,'courier_review':sum(r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','') for r in rows),'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
  if view=='dashboard':
   return {'payouts':s['settlements'][:7]}
  if view not in VIEWS:raise HTTPException(404)
@@ -98,7 +111,7 @@ def summary(scope:str='seller-27670',_=Depends(auth)):
  return {'total':len(s['orders']),'statuses':c,'claim_counts':cc,'settlement_counts':p,'pending_returns':c['RTO pending']+c['Return pending'],'received':c['Return received'],'exceptions':len(s['exceptions']),'claim_total':len(cl),'deduction_total':len(s['deductions']),'deduction_amount':round(sum(r['deduction_amount'] for r in s['deductions']),2),'deduction_pending':sum(r['status']=='Missing return / loss - claim review' for r in s['deductions']),'last_payment':last,'next_estimate':next_est,'claim_start':START,'claim_end':END,'today':today().isoformat(),'daily':s['daily'][:14],'cities':s['cities'][:7],'bank_matched_amount':sum(r['bank_amount'] or 0 for r in s['settlements'] if r['status']=='Bank matched'),'portal_net':round(sum(r['portal_amount'] or 0 for r in s['settlements']),2),'recent_claims':cl[:6]}
 @app.get('/api/order/{key}')
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
- s=snapshot(scope_ok(scope));d=s['details'].get(key)
+ s=snapshot(scope_ok(scope));d=order_detail(scope,key,s)
  if not d:raise HTTPException(404,'Order not found')
  return d
 @app.post('/api/pod/confirm-receipt')
@@ -112,7 +125,7 @@ async def confirm_pod_receipt(request:Request,scope:str='seller-27670',_=Depends
  s=await run_in_threadpool(snapshot,scope)
  matches=[r for r in s['pod'] if r['key']==key and r['awb']==awb and r['date']==pod_day and r['type']=='return' and r['status']=='Receipt verification pending']
  if len(matches)!=1:raise HTTPException(409,'No unique pending return POD. Refresh and verify evidence.')
- row=matches[0]; detail=s['details'].get(key)
+ row=matches[0]; detail=await run_in_threadpool(order_detail,scope,key,s)
  if not detail:raise HTTPException(409,'Order not found')
  order=detail['order']; fields=[e['fields'] for e in detail['events'] if e['source']!='pod']
  # Order-level receipt is not safe for multiple shipments or separate return IDs.
@@ -138,14 +151,15 @@ def get_rows(view,scope):
  s=snapshot(scope)
  if view=='claims':return claim_list(scope,s)
  if view=='monthly':return [r for r in s['orders'] if r['monthly_match']!='No monthly row']
- if view=='returns':return [r for r in s['orders'] if r['return_type'] in ('RTO','Customer return')]
+ if view=='returns':return [r for r in s['orders'] if r['return_type'] in ('RTO','Customer return','Lost shipment','Cancelled after pickup')]
  if view=='cancelled':return [r for r in s['orders'] if r['status']=='Cancelled']
  if view=='ready':return [r for r in s['orders'] if 'ready' in r['sources'].split(', ')]
  return s[view]
 def filtered(rows,q='',day='',status=''):
  if q:rows=[r for r in rows if q.lower() in ' '.join(str(v) for v in r.values()).lower()]
  if day:rows=[r for r in rows if r.get('order_date',r.get('date',''))==day]
- if status:rows=[r for r in rows if (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
+ if status=='Courier receipt review':rows=[r for r in rows if r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','')]
+ elif status:rows=[r for r in rows if (r.get('workflow') if r.get('workflow') not in (None,'Open') else (r.get('status') or r.get('monthly_match') or r.get('type') or r.get('kind') or 'Records'))==status or (status=='Open' and r.get('workflow')=='Open')]
  return rows
 @app.get('/api/table/{view}')
 def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),_=Depends(auth)):
@@ -155,11 +169,13 @@ def table(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',pa
 async def save_claim(key:str,request:Request,scope:str='seller-27670',_=Depends(auth)):
  scope_ok(scope); data=await request.json();status=data.get('status');ticket=str(data.get('ticket',''))[:120];note=str(data.get('note',''))[:2000]
  if status not in ('Open','Filed','Approved','Rejected','Closed'):raise HTTPException(400,'Invalid claim status')
- if not any(r['case_key']==key for r in snapshot(scope)['claims']):raise HTTPException(404,'Claim not found')
+ if not any(r['case_key']==key for r in claim_list(scope,snapshot(scope))):raise HTTPException(404,'Claim not found')
  if status=='Filed' and not ticket:raise HTTPException(400,'Ticket required')
  with engine.begin() as c:
   where=(claims.c.scope==scope)&(claims.c.case_key==key);vals=dict(status=status,ticket=ticket,note=note,updated=now())
-  if c.execute(select(claims.c.id).where(where)).first():c.execute(update(claims).where(where).values(**vals))
+  existing=c.execute(select(claims.c.id,claims.c.ticket,claims.c.status).where(where).with_for_update()).first()
+  if existing and existing.ticket and (ticket!=existing.ticket or status=='Open'):raise HTTPException(409,'Existing claim ticket must be retained; follow up on the original ticket')
+  if existing:c.execute(update(claims).where(where).values(**vals))
   else:c.execute(insert(claims).values(scope=scope,case_key=key,**vals))
  return {'status':'saved'}
 def safe_cell(v):
@@ -168,13 +184,16 @@ def safe_cell(v):
 @app.get('/api/export/{view}')
 def export(view:str,scope:str='seller-27670',q:str='',day:str='',status:str='',_=Depends(auth)):
  if view not in VIEWS|{'all'}:raise HTTPException(404)
- w=Workbook();w.remove(w.active)
+ w=Workbook(write_only=True)
  for name in (sorted(VIEWS) if view=='all' else [view]):
-  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status);headers=list(dict.fromkeys(k for r in rows for k in r)) or ['No records'];ws.append(headers)
+  ws=w.create_sheet(name[:31]);rows=filtered(get_rows(name,scope),q,day,status);headers=list(dict.fromkeys(k for r in rows for k in r)) or ['No records']
+  from openpyxl.utils import get_column_letter
+  ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=f'A1:{get_column_letter(len(headers))}{len(rows)+1}'
+  for i,h in enumerate(headers,1):ws.column_dimensions[get_column_letter(i)].width=min(46,max(14,len(h)+3))
+  cells=[]
+  for h in headers:
+   cell=WriteOnlyCell(ws,value=h);cell.fill=PatternFill('solid',fgColor='14342F');cell.font=Font(color='FFFFFF',bold=True);cells.append(cell)
+  ws.append(cells)
   for r in rows:ws.append([safe_cell(r.get(k)) for k in headers])
-  for c in ws[1]:c.fill=PatternFill('solid',fgColor='14342F');c.font=Font(color='FFFFFF',bold=True)
-  ws.sheet_view.showGridLines=True;ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
-  for cells in ws.columns:
-   ws.column_dimensions[cells[0].column_letter].width=min(46,max(14,len(str(cells[0].value))+3))
  b=io.BytesIO();w.save(b);b.seek(0)
  return StreamingResponse(b,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="returnledger-{view}.xlsx"'})

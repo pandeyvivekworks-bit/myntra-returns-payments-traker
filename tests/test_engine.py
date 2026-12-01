@@ -69,7 +69,7 @@ def test_negative_allocation_overlap_and_missing_utr():
 
 def test_received_condition_and_ambiguous_return():
  a=p('elites',order_release_id='R1',return_awb='B',return_type='customer_return',return_is_received='Yes',return_received_date='2026-02-01',return_condition='Damaged',payment_1_transaction_id='U1',payment_1_final_settlement='-100')
- s=reconcile([a],date(2026,4,10));assert s['deductions'][0]['status']=='Review received condition' and s['claims'][0]['status']=='Policy review'
+ s=reconcile([a],date(2026,4,10));assert s['deductions'][0]['status']=='Review received condition' and s['claims'][0]['status']=='Expired' and s['claims'][0]['deadline']=='2026-02-08'
  b=p('returns',order_id='R1',return_tracking_number='B2',type='Return');s=reconcile([a,b],date(2026,4,10));assert s['deductions'][0]['status']=='Review multiple shipment / return IDs'
 
 def test_r4_dates_and_pod_dedup():
