@@ -1,4 +1,6 @@
-import csv, io, json, re, hashlib, zipfile, os
+import csv, io, json, re, hashlib, zipfile, os, logging
+from sqlalchemy.exc import SQLAlchemyError
+log=logging.getLogger("returnledger.importer")
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
@@ -150,6 +152,13 @@ def ingest_one(scope,name,b):
   for start in range(0,len(parsed),1000):
    c.execute(insert(evidence),[dict(scope=scope,import_id=pk,row_no=i,kind=k,payload=json.dumps(p,ensure_ascii=False)) for k,i,p in parsed[start:start+1000]])
   return {'file':name,'status':'saved','kind':label,'rows':n,'mapped':len(parsed),'recovered':repair}
+def storage_error(e):
+ code=getattr(getattr(e,'orig',None),'sqlstate',None)
+ if code=='53100':return 'Database disk full (SQLSTATE 53100). Pause uploads and check PostgreSQL volume.'
+ if code and code.startswith('08'):return 'Database connection interrupted. Check Railway service and retry safely.'
+ if code=='53200':return 'Database memory exhausted (SQLSTATE 53200).'
+ return 'Database write failed'+(f' (SQLSTATE {code})' if code and re.fullmatch(r'[A-Z0-9]{5}',code) else '')+'. Check Railway database logs.'
+
 def ingest(scope,name,b):
  if not name.lower().endswith('.zip'):return [ingest_one(scope,name,b)]
  if len(b)>MAX_FILE:raise ValueError('ZIP exceeds 45 MiB')
@@ -157,9 +166,12 @@ def ingest(scope,name,b):
   files=[i for i in z.infolist() if not i.is_dir()]
   if len(files)>200 or sum(i.file_size for i in files)>MAX_EXPAND:raise ValueError('ZIP exceeds expanded limits')
   results=[]
-  for f in files:
+  for position,f in enumerate(files):
    n=PurePosixPath(f.filename).name
    if n.startswith('.') or not n.lower().endswith(('.csv','.xlsx','.pdf','.eml','.png','.jpg','.jpeg')):continue
    try:results.append(ingest_one(scope,n,z.read(f)))
-   except Exception as e:results.append({'file':n,'status':'failed','error':type(e).__name__})
+   except SQLAlchemyError as e:
+    msg=storage_error(e);log.error('ZIP database error: %s',msg);results.append({'file':n,'status':'failed','error':msg});results.extend({'file':PurePosixPath(x.filename).name,'status':'not_processed','error':'Stopped after database write error'} for x in files[position+1:] if not PurePosixPath(x.filename).name.startswith('.') and x.filename.lower().endswith(('.csv','.xlsx','.pdf','.eml','.png','.jpg','.jpeg')));break
+   except Exception as e:
+    log.warning('ZIP member import error: %s',type(e).__name__);results.append({'file':n,'status':'failed','error':type(e).__name__})
   return results

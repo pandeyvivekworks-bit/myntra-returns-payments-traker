@@ -1,4 +1,7 @@
-import os, secrets, io, json, re, hmac, csv
+import os, secrets, io, json, re, hmac, csv, logging
+from sqlalchemy.exc import SQLAlchemyError
+from app.importer import storage_error
+log=logging.getLogger("returnledger.import")
 from pathlib import Path
 from datetime import date,timedelta,datetime
 from zoneinfo import ZoneInfo
@@ -7,11 +10,11 @@ from collections import Counter
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form, Depends, Query
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import select, update, insert
+from sqlalchemy import select, update, insert, func
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill, Alignment
-from app.db import engine,init,imports,claims,now,batch_attempts
+from app.db import engine,init,imports,claims,now,batch_attempts,evidence
 from app.importer import ingest,MAX_FILE
 from app.journey import journey,journey_row,benchmarks,alerts,match_counts
 from app.pipeline import monthly_totals,payment_benchmarks,payment_estimate
@@ -84,26 +87,34 @@ async def upload(file:UploadFile=File(...),scope:str=Form('seller-27670'),_=Depe
   results=await run_in_threadpool(ingest,scope,name,b)
  except (ValueError,OSError) as e:
   results=[{'file':name,'status':'failed','error':str(e),'rows':0}]
- except Exception:
+ except SQLAlchemyError as e:
+  msg=storage_error(e); log.error('Import database error: %s',msg)
+  results=[{'file':name,'status':'failed','error':msg,'rows':0}]
+ except Exception as e:
+  log.error('Import error type: %s',type(e).__name__)
   results=[{'file':name,'status':'failed','error':'Invalid or unsupported report','rows':0}]
  def record():
   with engine.begin() as c:
    for r in results:c.execute(insert(batch_attempts).values(scope=scope,day=today().isoformat(),name=r['file'],status=r['status'],rows=r.get('rows',0),created=now()))
- await run_in_threadpool(record)
+ try:
+  await run_in_threadpool(record)
+ except SQLAlchemyError as e:
+  msg=storage_error(e);log.error("Batch history write failed: %s",msg)
+  # Source files commit independently; do not falsely report that they all failed.
+  for r in results:r["history_warning"]="Batch history could not be saved; inspect Import history. "+msg
  return results
 def daily_batches(scope):
  # Historical saved imports are counted directly; R4 attempt log supplies duplicate/failure counts.
  groups={}
  def group(day):return groups.setdefault(day,{'date':day,'batch_id':'BCH-'+day.replace('-',''),'files':0,'rows':0,'duplicates':0,'failed':0,'status':'Completed'})
  with engine.connect() as c:
-  ids=snapshot(scope)['source_file_ids'] if market_filter.get()!='all' else None
+  ids=None # File history is workspace-wide, including unrecognized reports.
   for r in c.execute(select(imports.c.id,imports.c.created,imports.c.rows).where(imports.c.scope==scope)):
    if ids is not None and r.id not in ids:continue
    try:d=datetime.fromisoformat(r.created).astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat()
    except (ValueError,TypeError):continue
    g=group(d);g['files']+=1;g['rows']+=r.rows or 0
   for r in c.execute(select(batch_attempts.c.day,batch_attempts.c.status).where(batch_attempts.c.scope==scope)):
-   if market_filter.get()!='all' and r.day not in groups:continue
    g=group(r.day)
    if r.status=='duplicate':g['duplicates']+=1
    if r.status=='failed':g['failed']+=1;g['status']='Needs review'
@@ -114,7 +125,7 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
  scope_ok(scope)
  if view in ('imports','batches'):
   if view=='imports':
-   b=get_rows('batches',scope);s=snapshot(scope);return {'batches':len(b),'files':sum(r['files'] for r in b),'duplicates':sum(r['duplicates'] for r in b),'failed':sum(r['failed'] for r in b),'today':next((r for r in b if r['date']==today().isoformat()),{}),'exceptions':len(get_rows('exceptions',scope)),'exception_counts':Counter(r['reason'] for r in get_rows('exceptions',scope))}
+   b=get_rows('batches',scope);return {'batches':len(b),'files':sum(r['files'] for r in b),'duplicates':sum(r['duplicates'] for r in b),'failed':sum(r['failed'] for r in b),'today':next((r for r in b if r['date']==today().isoformat()),{}),'exceptions':None,'exception_counts':{},'workspace_wide':True}
   rows=get_rows('batches',scope);return {'total':len(rows),'counts':Counter(r['status'] for r in rows),'deductions':0}
  s=snapshot(scope)
  if view=='claims':
@@ -146,10 +157,14 @@ def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  return d
 @app.get('/api/notifications')
 def notifications(scope:str='seller-27670',_=Depends(auth)):
- s=snapshot(scope_ok(scope)); a=alerts(claim_list(scope,s),today()); return {'total':len(a),'actionable':sum(r['status'] not in ('Filing deadline passed','Delivery dispute watch passed') for r in a),'counts':Counter(r['status'] for r in a),'followup_count':len(followup_rows(s))}
+ s=snapshot(scope_ok(scope)); a=alerts(claim_list(scope,s),today()); return {'total':len(a),'actionable':sum(r['status'] not in ('Filing deadline passed','Delivery dispute watch passed') for r in a),'counts':Counter(r['status'] for r in a),'followup_count':sum(1 for _ in iter_followups(s))}
 @app.get('/api/match-counts')
-def matches(scope:str='seller-27670',_=Depends(auth)):
- s=snapshot(scope_ok(scope));return dict(match_counts(s),payment_matched=sum(r['status']=='Payment matched' for r in s['payment_orders']),payment_review=sum(r['status'] not in ('Payment matched','Debit / zero net matched','Cancelled - payment review') for r in s['payment_orders']))
+def matches(scope:str='seller-27670',safe:bool=False,_=Depends(auth)):
+ scope_ok(scope)
+ if safe:
+  with engine.connect() as c:n=c.execute(select(func.count()).select_from(evidence).where(evidence.c.scope==scope)).scalar_one()
+  if n>60000:raise HTTPException(409,'Large workspace: automatic summary deferred. Verify server capacity before checking matching totals.')
+ s=snapshot(scope);return dict(match_counts(s),payment_matched=sum(r['status']=='Payment matched' for r in s['payment_orders']),payment_review=sum(r['status'] not in ('Payment matched','Debit / zero net matched','Cancelled - payment review') for r in s['payment_orders']))
 @app.post('/api/pod/confirm-receipt')
 async def confirm_pod_receipt(request:Request,scope:str='seller-27670',_=Depends(auth)):
  scope_ok(scope); data=await request.json()
@@ -195,24 +210,25 @@ def journey_projection(s):
    result.append(dict({k:r.get(k,'') for k in ('key','order','platform','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','invoice_no','payment_refs','journey_review','reco_order_status','reco_label','payment_status','bank_status','bank_credit_date','payment_date','payment_age_days','return_age','claim_days_left','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof)))
   _projection_snapshot=token;_projection_journey=result
   return result
-def followup_rows(s):
+def iter_followups(s):
  # Separate operational reminders from claim eligibility and from late payment proof.
- result=[]
- for r in journey_projection(s):
-  base=r.get('next_action','')
+ asof=today();stats=benchmarks(s['orders'],asof);paystats=payment_benchmarks(s['orders'],asof)
+ for original in s['orders']:
+  r=journey_row(original);j=journey(r,stats,asof);est={e['phase']:e['expected'] for e in j['estimates']}
+  r=dict({k:r.get(k,'') for k in ('key','order','platform','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','return_id','sku','invoice_no','payment_refs','journey_review','reco_order_status','reco_label','payment_status','bank_status','bank_credit_date','payment_date','payment_age_days','return_age','claim_days_left','claim_status','claim_deadline','next_action','tracking_age_days')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return',''),**payment_estimate(r,paystats,asof))
   if r.get('status') in ('In transit','Return pending','RTO pending'):
    expected=r.get('expected_customer') if r['status']=='In transit' else r.get('expected_return')
-   if expected and expected<today().isoformat():result.append(dict(r,status='Past historical delivery estimate',next_action='Check updated courier / return reports',followup_date=expected))
-  if r.get('payment_status')=='Outside uploaded payment period':result.append(dict(r,status='Later payment report needed',followup_date=r.get('payment_date',''),next_action='Upload corresponding payment month'))
-  elif r.get('payment_estimate_overdue',0)>0:result.append(dict(r,status='Past historical payment estimate',followup_date=r.get('expected_payment',''),next_action='Check latest payout reports; estimate is not a due date'))
-  elif r.get('payment_status') in ('Myntra payment missing','Elites payment missing','Partial payment match','Payment amount mismatch','UTR not matched','Payment review required','No payment evidence') and r.get('status')=='Delivered':result.append(dict(r,status='Payment evidence review',followup_date=r.get('payment_date',''),next_action='Review settlement and UTR; not proof of unpaid order'))
- return result
+   if expected and expected<today().isoformat():yield dict(r,status='Past historical delivery estimate',next_action='Check updated courier / return reports',followup_date=expected)
+  if r.get('payment_status')=='Outside uploaded payment period':yield dict(r,status='Later payment report needed',followup_date=r.get('payment_date',''),next_action='Upload corresponding payment month')
+  elif r.get('payment_estimate_overdue',0)>0:yield dict(r,status='Past historical payment estimate',followup_date=r.get('expected_payment',''),next_action='Check latest payout reports; estimate is not a due date')
+  elif r.get('payment_status') in ('Myntra payment missing','Elites payment missing','Partial payment match','Payment amount mismatch','UTR not matched','Payment review required','No payment evidence') and r.get('status')=='Delivered':yield dict(r,status='Payment evidence review',followup_date=r.get('payment_date',''),next_action='Review settlement and UTR; not proof of unpaid order')
+def followup_rows(s):return list(iter_followups(s))
 
 def raw_rows(view,scope):
  scope_ok(scope)
  if view=='batches':return daily_batches(scope)
  if view=='imports':
-  ids=snapshot(scope)['source_file_ids'] if market_filter.get()!='all' else None
+  ids=None # File history is workspace-wide, including unrecognized reports.
   with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc())) if ids is None or r.id in ids]
  s=snapshot(scope)
  if view=='alerts':return alerts(claim_list(scope,s),today())

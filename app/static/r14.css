@@ -1,0 +1,16 @@
+/* One accessible upload control; preserve R13 neutral themes. */
+.easy-upload .panel-head{align-items:flex-start;margin-bottom:16px}
+.easy-upload .panel-head p{margin:5px 0 0}
+.easy-upload .drop{padding:28px 18px;min-height:0;display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center}
+.easy-upload .drop h3,.easy-upload .drop p{margin:0;max-width:100%}
+.easy-upload .drop #files[hidden]{display:none!important}
+.easy-upload .drop #browseHero{width:auto;min-height:44px;padding:11px 22px;display:inline-flex;align-items:center;justify-content:center;gap:9px}
+.easy-upload .import-result:empty{display:none}
+.easy-upload .import-result{max-height:120px;overflow:auto;white-space:pre-line;text-align:left;width:100%;overflow-wrap:anywhere}
+#uploadReport{width:min(900px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;overflow:hidden}
+#uploadReport header{padding:16px 20px;border-bottom:1px solid var(--line)}
+#uploadReport #uploadBody{padding:16px 20px;overflow-y:auto;max-height:calc(100dvh - 125px);overscroll-behavior:contain}
+#uploadReport .r8-results{grid-template-columns:repeat(3,minmax(0,1fr))}
+#uploadReport .actions{display:flex;flex-wrap:wrap;gap:8px}
+.r14-error{padding:20px}.r14-error p{margin:12px 0;overflow-wrap:anywhere}
+@media(max-width:760px){.easy-upload .drop{padding:20px 12px}.easy-upload .drop #browseHero{width:100%}#uploadReport{width:calc(100vw - 16px);max-height:calc(100dvh - 16px)}#uploadReport header,#uploadReport #uploadBody{padding:12px}#uploadReport .r8-results{grid-template-columns:repeat(2,minmax(0,1fr))}#uploadReport .actions button{flex:1 1 100%}}
