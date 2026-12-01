@@ -15,7 +15,7 @@ def clean_status(s):return str(s or '').lower().strip()
 def key_for(p):
  i=p['ids']; return next(((k,i[k]) for k in STRONG if i.get(k)),None)
 def compact_id(v):return hashlib.sha256(v.encode()).hexdigest()[:22]
-DATE_FIELDS={'order_date','pickup','delivered','cancel','return_created','rto','lost','return_received','return_delivered'}
+DATE_FIELDS={'order_date','pickup','delivered','cancel','return_created','rto','lost','return_received','return_delivered','forward_inscan','forward_hub','return_hub'}
 DATE_SENTINELS={'1970-01-01','1900-01-01','1899-12-30','0001-01-01'}
 def present(p,field):
  v=p.get(field);return v not in ('',None) and not (field in DATE_FIELDS and v in DATE_SENTINELS)
@@ -221,6 +221,7 @@ def reconcile(rows,asof,compact_details=False):
   if bank:payment='Bank UTR matched; allocation pending'
   row={'key':ref,'order':key[2],'platform':key[0],'order_date':odate,'alias':alias,'brand':brand,'sku':latest(core,'sku',('orders','elites','ready')),'city':city,'state':state,'forward_awb':ident.get('fwd',''),'return_awb':ident.get('reverse',''),'status':status,'return_type':reason,'return_created':created or rto,'claim_anchor':anchor,'return_age':age(created or rto,asof),'return_received':recv,'pickup':pickup,'pickup_pod_date':pickup_pod_date,'return_pod_date':return_pod_date,'delivery':delivered,'cancel_date':cancel,'age':age(odate,asof),'payment':payment,'utr':', '.join(ut),'software_amount':sum(t['amount'] for t in tx)/100 if tx else None,'spf_amount':sum(p.get('amount') or 0 for p in spf[key].values())/100 if spf[key] else None,'sources':', '.join(source_set),'quantity':latest(core,'quantity') or '','monthly_match':'Daily + monthly' if 'monthly' in source_set and any(x in source_set for x in ('ready','orders','elites')) else 'Monthly only' if 'monthly' in source_set else 'No monthly row','source_count':len(g)}
   row.update(debit_fields,claim_category=category,claim_status=claim['status'] if claim else '',claim_deadline=claim['deadline'] if claim else '',claim_days_left=claim['days_left'] if claim else None,courier_return_date=rd,return_receipt_flag=receipt_flag)
+  row.update(rto_created=rto,forward_inscan=latest(core,'forward_inscan'),forward_hub=latest(core,'forward_hub'),return_hub=latest(core,'return_hub'),journey_review='Multiple shipment or return identities; estimates withheld' if review_identity else '')
   if debits:
    clock,days,left,opens,deadline=(claim['status'],claim['age'],claim['days_left'],claim['opens'],claim['deadline']) if claim else ('',None,None,'','')
    deduction_rows.append({'key':ref,'order':key[2],'order_date':odate,'alias':alias,**claim_awbs,'return_type':reason,'return_created':created or rto,'return_age':age(created or rto,asof),'claim_anchor':anchor,'opens':opens,'opens_in':claim['opens_in'] if claim else None,'return_received':recv,'return_pod_date':return_pod_date,'receipt_status':status,'return_condition':condition,'status':action,'claim_clock':clock,'deadline':deadline,'days_left':left,**debit_fields})

@@ -13,6 +13,7 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill, Alignment
 from app.db import engine,init,imports,claims,now,batch_attempts
 from app.importer import ingest,MAX_FILE
+from app.journey import journey,journey_row,benchmarks,alerts,match_counts
 from app.reconcile import snapshot,today,START,END,order_detail
 from starlette.concurrency import run_in_threadpool
 app=FastAPI(title='ReturnLedger',docs_url=None,redoc_url=None,openapi_url=None)
@@ -100,6 +101,7 @@ def insights(view:str,scope:str='seller-27670',_=Depends(auth)):
   rows=claim_list(scope,s);counts=Counter(r['status'] if r['workflow']=='Open' else r['workflow'] for r in rows)
   ages=[r['return_age'] for r in rows if r.get('return_age') is not None];left=[r['days_left'] for r in rows if r.get('days_left') is not None]
   return {'counts':counts,'courier_review':sum(r.get('workflow')=='Open' and 'Courier says delivered' in r.get('reason','') for r in rows),'total':len(rows),'received':sum(r['status']=='Return received' for r in s['orders']),'deductions':sum(r['deduction_amount'] or 0 for r in rows),'average_age':round(sum(ages)/len(ages)) if ages else None,'average_left':round(sum(left)/len(left)) if left else None,'aging':[{'label':label,'age':sum(lo<=n<=hi for n in ages),'left':sum(lo<=n<=hi for n in left)} for label,lo,hi in [('0–30',0,30),('31–60',31,60),('61–90',61,90),('91+',91,100000)]],'age_total':len(ages),'left_total':len(left)}
+ if view=='journey':return {'total':len(s['orders']),'counts':Counter(r['status'] for r in s['orders']),'deductions':0}
  if view=='dashboard':
   return {'payouts':s['settlements'][:7]}
  if view not in VIEWS:raise HTTPException(404)
@@ -113,7 +115,14 @@ def summary(scope:str='seller-27670',_=Depends(auth)):
 def order(key:str,scope:str='seller-27670',_=Depends(auth)):
  s=snapshot(scope_ok(scope));d=order_detail(scope,key,s)
  if not d:raise HTTPException(404,'Order not found')
+ d=dict(d); d['journey']=journey(d['order'],benchmarks(s['orders'],today()),today())
  return d
+@app.get('/api/notifications')
+def notifications(scope:str='seller-27670',_=Depends(auth)):
+ s=snapshot(scope_ok(scope)); a=alerts(claim_list(scope,s),today()); return {'total':len(a),'actionable':sum(r['status'] not in ('Filing deadline passed','Delivery dispute watch passed') for r in a),'counts':Counter(r['status'] for r in a)}
+@app.get('/api/match-counts')
+def matches(scope:str='seller-27670',_=Depends(auth)):
+ return match_counts(snapshot(scope_ok(scope)))
 @app.post('/api/pod/confirm-receipt')
 async def confirm_pod_receipt(request:Request,scope:str='seller-27670',_=Depends(auth)):
  scope_ok(scope); data=await request.json()
@@ -142,13 +151,20 @@ def download_original(id:int,scope:str='seller-27670',_=Depends(auth)):
  if not r:raise HTTPException(404)
  from urllib.parse import quote
  return StreamingResponse(io.BytesIO(r.data),media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(r.name,safe='')})
-VIEWS={'batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
+VIEWS={'journey','alerts','batches','deductions','orders','claims','settlements','pod','exceptions','daily','cities','statewise','imports','monthly','returns','cancelled','ready'}
 def get_rows(view,scope):
  scope_ok(scope)
  if view=='batches':return daily_batches(scope)
  if view=='imports':
   with engine.connect() as c:return [dict(r._mapping) for r in c.execute(select(*[col for col in imports.c if col.name!='data']).where(imports.c.scope==scope).order_by(imports.c.id.desc()))]
  s=snapshot(scope)
+ if view=='alerts':return alerts(claim_list(scope,s),today())
+ if view=='journey':
+  asof=today(); stats=benchmarks(s['orders'],asof); result=[]
+  for r in s['orders']:
+   r=journey_row(r); j=journey(r,stats,asof); est={e['phase']:e['expected'] for e in j['estimates']}
+   result.append(dict({k:r.get(k,'') for k in ('key','order','order_date','pickup','forward_inscan','forward_hub','delivery','return_created','return_hub','courier_return_date','return_received','return_pod_date','status','forward_awb','return_awb','sku','journey_review')},**j['durations'],expected_customer=est.get('forward',''),expected_return=est.get('return','')))
+  return result
  if view=='claims':return claim_list(scope,s)
  if view=='monthly':return [r for r in s['orders'] if r['monthly_match']!='No monthly row']
  if view=='returns':return [r for r in s['orders'] if r['return_type'] in ('RTO','Customer return','Lost shipment','Cancelled after pickup')]
