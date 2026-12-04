@@ -23,7 +23,7 @@ async def lifespan(app):
     r.stop.clear();r.wake.clear();t=threading.Thread(target=r.worker,daemon=True,name='returnledger-import');t.start()
     yield
     r.stop.set();r.wake.set();t.join(timeout=3)
-app=FastAPI(title='ReturnLedger R15',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+app=FastAPI(title='ReturnLedger R15.3',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent/'static'),name='static')
 security=HTTPBasic(auto_error=False)
 def auth(c:HTTPBasicCredentials=Depends(security)):
