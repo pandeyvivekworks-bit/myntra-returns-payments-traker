@@ -90,9 +90,10 @@ def rows_for(name,b):
 def report_kind(name,headers):
     h=set(headers)-{''}
     if {'order_line_id','return_tracking_number','deliver_to_seller_date','seller_id','status'}<=h:return 'myntra_return'
+    if {'order_item_id','awb_number','order_release_id','marketplace','alias_name'}<=h:return 'ready_ship'
     if {'sub_order_number','sent_awb','return_is_received','return_received_date','item_status','platform'}<=h:return 'elites'
     if h=={'tracking_id'} and re.match(r'^RETURNS_\d{4}-\d{2}-\d{2}(?:_|\.)',name,re.I):return 'return_pod'
-    raise ValueError('Unsupported report: only Myntra Return Delivery, Elites Order Analysis and dated RETURNS POD are accepted')
+    raise ValueError('Unsupported report: only Ready to Ship, Myntra Return Delivery, Elites Order Analysis and dated RETURNS POD are accepted')
 
 def unpack(name,b):
     if not name.lower().endswith('.zip'): yield name,b;return
@@ -106,7 +107,7 @@ def unpack(name,b):
             yield n,z.read(i)
 
 def read_report(name,b):
-    records={}; kind=None; count=0; bad_dates=0; invalid=0
+    records={}; kind=None; count=0; bad_dates=0; invalid=0; outside=0
     report_match=re.search(r'Order_Analysis_(\d{2}-\d{2}-\d{4})_(\d{2}-\d{2}-\d{2})',name,re.I)
     report_version=(day(report_match[1])+'T'+report_match[2].replace('-',':')) if report_match and day(report_match[1]) else '0000-00-00T00:00:00'
     for h,rows in rows_for(name,b):
@@ -122,6 +123,12 @@ def read_report(name,b):
                 awb=code(r.get('tracking_id')); d=day(name[8:18])
                 if not awb or not d:invalid+=1;continue
                 records[awb]={'awb':awb,'day':d};continue
+            if k=='ready_ship':
+                if 'myntra' not in text(r.get('marketplace')).lower() or text(r.get('alias_name')).lower()!='my_twinslady':outside+=1;continue
+                line=code(r.get('order_item_id')); awb=code(r.get('awb_number')); rel=code(r.get('order_release_id')); tag=code(r.get('bag_id_tagloop_id'))
+                if not line or not awb:invalid+=1;continue
+                if line in records and records[line][0]['elite_forward']!=awb:raise ValueError('Conflicting AWBs for the same order item in Ready to Ship report')
+                records[line]=({'line':line,'release':rel,'sku':text(r.get('sku')),'brand':text(r.get('brand')),'elite_forward':awb,'order_date':day(r.get('order_date')),'tagloop':tag},[(awb,'scan')]);continue
             if k=='myntra_return':
                 if ident(r.get('seller_id'))!='27670':raise ValueError('Report contains a different seller ID')
                 line=code(r.get('order_line_id'))
@@ -142,7 +149,8 @@ def read_report(name,b):
                 ready=not(can or picked or rec or typ or ed) and (st.replace('_',' ') in {'ready to ship','ready for pickup','ready','packed','confirmed','invoiced','printed','ready to dispatch'} or (st in {'created','processing','open','pending'} and shipping=='shipment created'))
                 records[line]=({'line':line,'elite':True,'release':rel,'sku':text(r.get('sku')),'brand':text(r.get('brand')),'elite_forward':f,'elite_return':rev,'elite_status':st,'elite_type':typ,'elite_pickup':'yes' if picked else 'no','elite_cancel':'yes' if can else 'no','elite_report':report_version,'order_date':day(r.get('order_date')),'elite_date':ed,'received':rec,'receipt_date':rd if rec else None,'receipt_condition':text(r.get('return_condition')),'ready':ready,'cancelled':can,'cancel_date':day(r.get('cancellation_date')),'pickup_date':day(r.get('pickup_scan_datetime')),'tagloop':tag},[(rev,'return')] if rev else [])
                 records[line][1].extend((x,'scan') for x in (f,rel,tag,line) if x)
-    if not kind or not records:raise ValueError('No valid report rows')
+    if not kind or not records:raise ValueError('No valid report rows for MY_Twinslady'+(f'; {outside} rows belong to other seller/platform accounts' if outside else ''))
+    if outside:invalid+=outside
     return kind,records,count,bad_dates,invalid
 
 def refresh_pod(c,affected,awbs):
@@ -178,6 +186,22 @@ def import_one(name,b):
         if c.execute(select(files.c.digest).where(files.c.digest==digest)).first():return kind,count,'Duplicate file — skipped'
         if kind=='return_pod':
             upsert(c,pods,list(records.values()),['awb','day']);refresh_pod(c,set(),set(records))
+        elif kind=='ready_ship':
+            # Ready snapshots provide dispatch evidence only, never overwrite lifecycle or receipt evidence.
+            existing={}
+            for batch in chunks(records):
+                for row in c.execute(select(orders).where(O.line.in_(batch))).mappings():existing[row['line']]=dict(row)
+            updates=[]; link_rows=[]; skipped=0
+            for line,(r,ls) in records.items():
+                old=existing.get(line,{})
+                blocked=bool(old.get('scanned_at') or old.get('cancelled') or old.get('portal') or old.get('received') or old.get('pod_date') or old.get('pod_ambiguous') or old.get('elite_date') or old.get('elite_type') or old.get('elite_pickup')=='yes' or (old.get('elite') and not old.get('ready')))
+                if blocked:skipped+=1;continue
+                # Conflicting AWBs need review rather than replacing a parcel identifier.
+                if old.get('elite_forward') and old['elite_forward']!=r['elite_forward']:skipped+=1;continue
+                r={k:(old.get(k) or v) for k,v in r.items()};r['ready']=True
+                updates.append(r);link_rows.extend(dict(line=line,awb=x,source='ready',role=role) for x,role in ls)
+            if updates:upsert(c,orders,updates,['line'],[k for k in updates[0] if k!='line'])
+            upsert(c,links,link_rows,['line','awb','source','role'])
         else:
             src='portal' if kind=='myntra_return' else 'elite'; affected=set(records); awbs=set(); existing={}
             for batch in chunks(affected):
@@ -203,7 +227,7 @@ def import_one(name,b):
             if rows:upsert(c,orders,rows,['line'],[k for k in rows[0] if k!='line'])
             upsert(c,links,link_rows,['line','awb','source','role']);refresh_pod(c,changed,awbs)
         c.execute(insert(files).values(digest=digest,name=name,kind=kind,rows=count,created=stamp()))
-    return kind,count,f'{len(records):,} valid unique rows; {bad:,} missing full delivery dates; {invalid:,} invalid IDs skipped'
+    return kind,count,f'{len(records):,} valid unique rows; {bad:,} missing full delivery dates; {invalid:,} invalid / out-of-workspace rows skipped'+(f'; {skipped:,} protected/conflicting existing orders skipped' if kind=='ready_ship' else '')
 
 wake=threading.Event(); stop=threading.Event()
 def enqueue(name,b):
@@ -334,7 +358,9 @@ def cancel_scan(raw,fmt):
     token=code(raw)
     if not token:raise ValueError('Invalid barcode')
     with write_lock,engine.begin() as c:
-        match=or_(O.line==token,O.release==token,O.scan_code==token,O.line.in_(select(links.c.line).where(links.c.awb==token,links.c.role=='scan')))
+        match=and_(O.line.in_(select(links.c.line).where(links.c.awb==token,links.c.role=='scan')),or_(O.elite_forward==token,O.portal_forward==token,O.scan_code==token))
+        if fmt=='manual':match=or_(match,O.line==token,O.release==token)
+        # Do not cancel by SKU, tagloop, return AWB or arbitrary 2D payload.
         stmt=select(orders).where(match).limit(3)
         if c.dialect.name=='postgresql':stmt=stmt.with_for_update()
         rs=c.execute(stmt).mappings().all()
