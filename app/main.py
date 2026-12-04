@@ -23,7 +23,7 @@ async def lifespan(app):
     r.stop.clear();r.wake.clear();t=threading.Thread(target=r.worker,daemon=True,name='returnledger-import');t.start()
     yield
     r.stop.set();r.wake.set();t.join(timeout=3)
-app=FastAPI(title='ReturnLedger R15.3',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+app=FastAPI(title='ReturnLedger R15.4',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent/'static'),name='static')
 security=HTTPBasic(auto_error=False)
 def auth(c:HTTPBasicCredentials=Depends(security)):
@@ -47,9 +47,9 @@ def scopes(_=Depends(auth)):return [r.SCOPE]
 @app.get('/api/dashboard')
 def dashboard(_=Depends(auth)):return r.dashboard()
 @app.get('/api/page/{view}')
-def page(view:str,q:str=Query('',max_length=100),from_date:str='',to_date:str='',page:int=Query(1,ge=1,le=100000),size:int=Query(20,ge=1,le=100),_=Depends(auth)):
+def page(view:str,q:str=Query('',max_length=100),from_date:str='',to_date:str='',series:str=Query('',max_length=10),page:int=Query(1,ge=1,le=100000),size:int=Query(20,ge=1,le=100),_=Depends(auth)):
     if any(v and r.day(v)!=v for v in (from_date,to_date)) or (from_date and to_date and from_date>to_date):raise HTTPException(400,'Invalid date range')
-    try:total,rows=r.page(view,q.strip(),from_date,to_date,(page-1)*size,size)
+    try:total,rows=r.page(view,q.strip(),from_date,to_date,(page-1)*size,size,series)
     except ValueError as e:raise HTTPException(400,str(e))
     return {'total':total,'page':page,'size':size,'rows':rows}
 @app.post('/api/import',status_code=202)
@@ -76,13 +76,14 @@ def scan(s:Scan,_=Depends(auth)):
     except LookupError as e:raise HTTPException(404,str(e))
     except ValueError as e:raise HTTPException(409,str(e))
 @app.get('/api/export/{view}')
-def export(view:str,q:str=Query('',max_length=100),from_date:str='',to_date:str='',_=Depends(auth)):
+def export(view:str,q:str=Query('',max_length=100),from_date:str='',to_date:str='',series:str=Query('',max_length=10),_=Depends(auth)):
     if view not in {*r.conditions(),'pod','imports'}:raise HTTPException(400,'Unknown view')
     if any(v and r.day(v)!=v for v in (from_date,to_date)) or (from_date and to_date and from_date>to_date):raise HTTPException(400,'Invalid dates')
+    if series not in ('','MYS','MYR','MYE','OTHER','UNKNOWN'):raise HTTPException(400,'Unknown AWB series')
     def stream():
         yield '\ufeff';offset=0; keys=None
         while True:
-            total,rows=r.page(view,q,from_date,to_date,offset,100)
+            total,rows=r.page(view,q,from_date,to_date,offset,100,series)
             if not rows:break
             f=io.StringIO();w=csv.writer(f)
             if keys is None:keys=list(rows[0]);w.writerow(keys)

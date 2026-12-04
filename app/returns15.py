@@ -338,7 +338,28 @@ def conditions():
     cancelled=or_(O.scanned_at.is_not(None),O.cancelled.is_(True))
     # Missing parcel alert and NPR claim watch are separate; a delivered status does not prove eligibility.
     watch=and_(active,return_related,O.portal.is_(True),O.portal_date.is_not(None),O.portal_date<=today().isoformat(),O.received.is_(False),O.pod_date.is_(None),O.pod_ambiguous.is_(False))
-    return {'claimwatch':watch,'returns':and_(active,return_related),'missing':missing,'pending':pending,'review':review,'ready':ready,'cancelled':cancelled,'received':and_(active,return_related,O.received.is_(True))}
+    delivery_review=and_(active,return_related,O.portal.is_(True),func.lower(O.portal_status).in_(['ret delivered','delivered','return delivered']),O.portal_date.is_not(None),O.portal_date<=today().isoformat(),O.received.is_(False))
+    return {'deliveryreview':delivery_review,'claimwatch':watch,'returns':and_(active,return_related),'missing':missing,'pending':pending,'review':review,'ready':ready,'cancelled':cancelled,'received':and_(active,return_related,O.received.is_(True))}
+def awb_series(value):
+    value=(value or '').upper()
+    return next((p for p in ('MYS','MYR','MYE') if value.startswith(p)), 'OTHER' if value else 'UNKNOWN')
+def claim_countdowns(r, now):
+    creation=r.get('creation_date'); delivery=r.get('portal_date')
+    result={'awb_series':awb_series(r.get('portal_return') or r.get('elite_return') or r.get('portal_forward') or r.get('elite_forward')),
+            'awb_series_basis':'Return / RTO tracking' if r.get('portal_return') or r.get('elite_return') else 'Forward tracking (fallback)',
+            'forward_awb_series':awb_series(r.get('elite_forward') or r.get('portal_forward')),
+            'claim_category':r.get('portal_type') or 'Unknown — review', 'claim_age_days':None,'delivery_age_days':None,'delivery_days_left':None,'delivery_review_deadline':None,'delivery_review_status':'Not a reported delivery discrepancy', 'claim_as_of':now.isoformat()}
+    if creation and not r.get('conflict'):
+        result['claim_age_days']=(now-date.fromisoformat(creation)).days
+    if delivery and r.get('delivery_review'):
+        age=(now-date.fromisoformat(delivery)).days
+        result.update(delivery_age_days=age)
+        if delivery<POLICY_START:
+            result['delivery_review_status']='Review prior policy'
+        else:
+            result.update(delivery_days_left=7-age,delivery_review_deadline=(date.fromisoformat(delivery)+timedelta(days=7)).isoformat(),delivery_review_status='Delivery review overdue — verify' if age>7 else 'Delivery review due today' if age==7 else 'Review delivery discrepancy now')
+    return result
+
 def detail_row(r):
     r=dict(r); a=r.get('anchor'); rec=r.get('receipt_date'); scanned=r.get('scanned_at'); age=(today()-date.fromisoformat(a)).days if a else None
     due=(date.fromisoformat(a)+timedelta(days=7)).isoformat() if a else None
@@ -357,9 +378,9 @@ def detail_row(r):
         else:
             origin=date.fromisoformat(creation); claim_open=(origin+timedelta(days=60)).isoformat(); claim_end=(origin+timedelta(days=120)).isoformat(); claim_days=(date.fromisoformat(claim_end)-today()).days; claim_days_until_open=max(0,(date.fromisoformat(claim_open)-today()).days)
             claim_status='Window not open' if today().isoformat()<claim_open else 'Window passed — review' if claim_days<0 else 'NPR window open — verify evidence'
-    return {k:r.get(k) for k in ['line','release','sku','brand','portal','elite','portal_forward','portal_return','elite_forward','elite_return','portal_type','portal_status','elite_status','elite_type','order_date','portal_order_date','portal_date','elite_date','receipt_date','receipt_condition','pod_date','pod_ambiguous','cancel_date','scanned_at','scan_code','scan_format','anchor','anchor_source','creation_date','creation_basis','return_id']} | {'line':display_line(r['line']),'seller_alias':seller_label(r['line']),'status':status,'claim_status':claim_status,'claim_open':claim_open,'claim_deadline':claim_end,'claim_days_left':claim_days,'claim_days_until_open':claim_days_until_open,'provisional_delivery_followup_target':(date.fromisoformat(r['portal_date'])+timedelta(days=7)).isoformat() if r.get('claim_watch') and r.get('portal_date') else None,'age':age,'due':due,'received':r['received'],'receipt_delay_days':(date.fromisoformat(rec)-date.fromisoformat(a)).days if rec and a else None,'forward_awb':r['elite_forward'] or r['portal_forward'],'return_awb':r['elite_return'] or r['portal_return']}
-def order_select():return select(orders,C.creation_date,C.creation_basis,C.return_id,C.conflict,conditions()['claimwatch'].label('claim_watch'),anchor.label('anchor'),anchor_source.label('anchor_source'),expected.label('expected')).select_from(joined)
-def query_view(view,q='',start='',end=''):
+    return {k:r.get(k) for k in ['line','release','sku','brand','portal','elite','portal_forward','portal_return','elite_forward','elite_return','portal_type','portal_status','elite_status','elite_type','order_date','portal_order_date','portal_date','elite_date','receipt_date','receipt_condition','pod_date','pod_ambiguous','cancel_date','scanned_at','scan_code','scan_format','anchor','anchor_source','creation_date','creation_basis','return_id']} | {'line':display_line(r['line']),'seller_alias':seller_label(r['line']),'status':status,'claim_status':claim_status,'claim_open':claim_open,'claim_deadline':claim_end,'claim_days_left':claim_days,'claim_days_until_open':claim_days_until_open,'provisional_delivery_followup_target':(date.fromisoformat(r['portal_date'])+timedelta(days=7)).isoformat() if r.get('claim_watch') and r.get('portal_date') else None,'age':age,'due':due,'received':r['received'],'receipt_delay_days':(date.fromisoformat(rec)-date.fromisoformat(a)).days if rec and a else None,'forward_awb':r['elite_forward'] or r['portal_forward'],'return_awb':r['elite_return'] or r['portal_return']} | claim_countdowns(r,today())
+def order_select():return select(orders,C.creation_date,C.creation_basis,C.return_id,C.conflict,conditions()['claimwatch'].label('claim_watch'),conditions()['deliveryreview'].label('delivery_review'),anchor.label('anchor'),anchor_source.label('anchor_source'),expected.label('expected')).select_from(joined)
+def query_view(view,q='',start='',end='',series=''):
     filters=conditions()
     if view not in filters:raise ValueError('Unknown view')
     pred=[filters[view]]
@@ -367,12 +388,18 @@ def query_view(view,q='',start='',end=''):
         # exact ID/AWB lookup with indexes; prefix SKU/brand for operational search.
         token=q.upper(); like=q.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
         pred.append(or_(O.line==token,O.release==token,O.scan_code==token,O.sku.ilike(like,escape='\\'),O.brand.ilike(like,escape='\\'),O.line.in_(select(links.c.line).where(links.c.awb==token))))
-    dt=func.coalesce(func.substr(O.scanned_at,1,10),O.cancel_date) if view=='cancelled' else func.coalesce(O.order_date,O.portal_order_date) if view=='ready' else O.receipt_date if view=='received' else O.portal_date if view=='claimwatch' else anchor
+    if series:
+        awb=func.upper(func.coalesce(func.nullif(O.portal_return,''),func.nullif(O.elite_return,''),func.nullif(O.portal_forward,''),func.nullif(O.elite_forward,''),''))
+        if series in ('MYS','MYR','MYE'):pred.append(awb.like(series+'%'))
+        elif series=='UNKNOWN':pred.append(awb=='')
+        elif series=='OTHER':pred.append(and_(awb!='',*[~awb.like(p+'%') for p in ('MYS','MYR','MYE')]))
+        else:raise ValueError('Unknown AWB series')
+    dt=func.coalesce(func.substr(O.scanned_at,1,10),O.cancel_date) if view=='cancelled' else func.coalesce(O.order_date,O.portal_order_date) if view=='ready' else O.receipt_date if view=='received' else O.portal_date if view in ('claimwatch','deliveryreview') else anchor
     if start:pred.append(dt>=start)
     if end:pred.append(dt<=end)
     return pred
 
-def page(view,q,start,end,offset,size):
+def page(view,q,start,end,offset,size,series=''):
     if view=='pod':
         pred=[]
         if q:pred.append(pods.c.awb==q.upper())
@@ -391,10 +418,10 @@ def page(view,q,start,end,offset,size):
             total=c.execute(select(func.count()).select_from(jobs).where(*pred)).scalar_one()
             rows=[dict(r) for r in c.execute(select(*[x for x in jobs.c if x.name not in ('data','digest')]).where(*pred).order_by(jobs.c.id.desc()).offset(offset).limit(size)).mappings()]
         return total,rows
-    pred=query_view(view,q,start,end)
+    pred=query_view(view,q,start,end,series)
     with engine.connect() as c:
         total=c.execute(select(func.count()).select_from(joined).where(*pred)).scalar_one()
-        rows=[detail_row(r) for r in c.execute(order_select().where(*pred).order_by(*([C.creation_date.asc().nulls_last(),O.line] if view=='claimwatch' else [O.line])).offset(offset).limit(size)).mappings()]
+        rows=[detail_row(r) for r in c.execute(order_select().where(*pred).order_by(*([C.creation_date.asc().nulls_last(),O.line] if view=='claimwatch' else [O.portal_date.asc().nulls_last(),O.line] if view=='deliveryreview' else [O.line])).offset(offset).limit(size)).mappings()]
         if view=='cancelled':
             for row in rows:
                 if not row['scanned_at']:row['status']='Cancelled — source report'
